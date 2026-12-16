@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Face → 3D</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;font:15px system-ui,sans-serif;background:#111;color:#eee;display:grid;grid-template-columns:1fr 1fr;height:100vh}
+section{display:flex;flex-direction:column;padding:16px;gap:12px;min-height:0}
+h1{font-size:16px;margin:0;font-weight:600}
+.stage{flex:1;min-height:0;background:#000;border-radius:10px;position:relative;overflow:hidden}
+video,canvas#snap,img#shot,#viewer canvas{width:100%;height:100%;object-fit:contain;display:block}
+video{transform:scaleX(-1)}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+button{background:#2d6cdf;color:#fff;border:0;border-radius:8px;padding:9px 16px;font:inherit;cursor:pointer}
+button.alt{background:#333}button:disabled{opacity:.4;cursor:default}
+a.btn{color:#8ab4ff}
+label{font-size:13px;color:#aaa}select{background:#222;color:#eee;border:1px solid #444;border-radius:6px;padding:4px}
+#msg{font-size:13px;color:#aaa;min-height:1.2em}
+.hide{display:none!important}
+.strip{display:flex;gap:8px}.strip div{flex:1;aspect-ratio:1;background:#000;border:2px solid #333;border-radius:8px;position:relative;overflow:hidden;cursor:pointer}
+.strip div.on{border-color:#2d6cdf}.strip div.ok{border-color:#2e9d5b}
+.strip img{width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}.strip span{position:absolute;left:4px;bottom:2px;font-size:11px;color:#ccc;text-shadow:0 0 3px #000}
+#overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;padding:18px;pointer-events:none;text-align:center}
+#prompt{font-size:22px;font-weight:600;text-shadow:0 0 8px #000,0 0 3px #000}#count{font-size:72px;font-weight:700;text-shadow:0 0 10px #000;line-height:1}
+#flash{position:absolute;inset:0;background:#fff;opacity:0;transition:opacity .35s;pointer-events:none}
+progress{width:100%;height:10px}input[type=email]{background:#222;color:#eee;border:1px solid #444;border-radius:6px;padding:7px;min-width:220px}
+@media(max-width:800px){body{grid-template-columns:1fr;grid-template-rows:1fr 1fr;height:auto}}
+</style>
+<script type="importmap">{"imports":{"three":"./vendor/three.module.js"}}</script>
+</head><body>
+<section>
+  <h1>1. Capture</h1>
+  <div class="row"><input id="email" type="email" placeholder="Email me the STL (optional)"><button id="saveEmail" class="alt">Save</button></div>
+  <div class="stage">
+    <video id="cam" autoplay playsinline muted></video>
+    <div id="overlay"><div id="count"></div><div id="prompt"></div></div><div id="flash"></div>
+  </div>
+  <div class="strip" id="strip"></div>
+  <div class="row">
+    <button id="start">Start guided capture</button>
+    <button id="go" class="hide">Make 3D model</button>
+    <label>Quality <select id="quality">
+      <option value="5,256">Fast</option><option value="5,320" selected>Better</option><option value="8,384">Best (slow)</option>
+    </select></label>
+  </div>
+  <progress id="bar" class="hide" max="1" value="0"></progress>
+  <div id="msg">Starting camera…</div>
+</section>
+<section>
+  <h1>2. 3D model</h1>
+  <div class="stage">
+    <div id="viewer" style="width:100%;height:100%"></div><div id="empty" style="position:absolute;inset:0;display:grid;place-items:center;color:#555">No model yet</div>
+  </div>
+  <div class="row"><a id="stl" class="btn hide">Download .stl</a><a id="glb" class="btn hide">Download .glb</a><a id="obj" class="btn hide">Download .obj</a></div>
+</section>
+<canvas id="snap" class="hide"></canvas>
+<script>
+const $=id=>document.getElementById(id), say=t=>$("msg").textContent=t, sleep=ms=>new Promise(r=>setTimeout(r,ms));
+// name = what the user does; the server maps it to the model's view
+const STEPS=[
+ {name:"center",    label:"Center",     prompt:"Look straight at the camera"},
+ {name:"turn_left", label:"Turn left",  prompt:"Turn your head to YOUR left — show your profile"},
+ {name:"turn_right",label:"Turn right", prompt:"Turn your head to YOUR right — show your profile"},
+ {name:"up",        label:"Up",         prompt:"Tilt your head up"},
+ {name:"down",      label:"Down",       prompt:"Tilt your head down"},
+];
+const REQUIRED=["center","turn_left","turn_right"];
+const shots={}, thumbs={}; let jobId=null, busy=false, submitted=false;
+const j=async(url,opt={})=>{const r=await fetch(url,{credentials:"same-origin",...opt});if(!r.ok)throw new Error((await r.text()).slice(0,200));return r.status===204?null:r.json()};
+
+for(const s of STEPS){const d=document.createElement("div");d.innerHTML=`<span>${s.label}</span>`;d.onclick=()=>jobId&&!busy&&!submitted&&capture([s]);$("strip").append(d);thumbs[s.name]=d}
+
+async function init(){
+  await j("/api/session",{method:"POST"});
+  const me=await j("/api/session"); if(me.email)$("email").value=me.email;
+  try{await (async()=>{const s=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:1280},height:{ideal:960}},audio:false});$("cam").srcObject=s})();say("Ready.")}
+  catch(e){say("Camera error: "+e.message)}
+  const p=new URLSearchParams(location.search);
+  if(p.get("job"))return openResult(p.get("job"),p.get("t"));
+  const active=me.jobs.find(x=>x.status==="queued"||x.status==="running");
+  if(active)follow(active.id); else if(me.jobs.find(x=>x.status==="done"))openResult(me.jobs.find(x=>x.status==="done").id);
+}
+$("saveEmail").onclick=async()=>{try{await j("/api/session/email",{method:"PUT",headers:{"content-type":"application/json"},body:JSON.stringify({email:$("email").value})});say("Email saved.")}catch(e){say("Email not saved: "+e.message)}};
+
+function snapshot(){const v=$("cam"),c=$("snap");c.width=v.videoWidth;c.height=v.videoHeight;c.getContext("2d").drawImage(v,0,0);   // un-mirrored for the model
+  return new Promise(r=>c.toBlob(r,"image/png"))}
+
+async function capture(steps){
+  busy=true;$("start").disabled=true;
+  try{
+    for(const s of steps){
+      for(const k in thumbs)thumbs[k].classList.remove("on");thumbs[s.name].classList.add("on");
+      $("prompt").textContent=s.prompt;
+      for(let n=4;n>0;n--){$("count").textContent=n;await sleep(1000)}
+      $("count").textContent="";const b=await snapshot();
+      $("flash").style.opacity=.9;setTimeout(()=>$("flash").style.opacity=0,120);
+      await j(`/api/jobs/${jobId}/photos/${s.name}`,{method:"PUT",body:b});
+      shots[s.name]=b;thumbs[s.name].querySelector("img")?.remove();
+      const im=new Image();im.src=URL.createObjectURL(b);thumbs[s.name].prepend(im);thumbs[s.name].classList.add("ok");
+    }
+    $("prompt").textContent="";for(const k in thumbs)thumbs[k].classList.remove("on");
+    const ready=REQUIRED.every(n=>shots[n]);
+    $("go").classList.toggle("hide",!ready);
+    say(ready?"Check the thumbnails (click one to retake it), then make the model.":"Keep going — center, left and right are required.");
+  }catch(e){say("Error: "+e.message);$("prompt").textContent=""}
+  finally{busy=false;$("start").disabled=false}
+}
+$("start").onclick=async()=>{
+  jobId=(await j("/api/jobs",{method:"POST"})).id;submitted=false;for(const k in shots)delete shots[k];
+  for(const k in thumbs){thumbs[k].classList.remove("ok");thumbs[k].querySelector("img")?.remove()}
+  capture(STEPS)};
+$("go").onclick=async()=>{
+  const [steps,resolution]=$("quality").value.split(",").map(Number);
+  try{await j(`/api/jobs/${jobId}/submit`,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({steps,resolution})});
+    $("go").classList.add("hide");submitted=true;follow(jobId)}catch(e){say("Error: "+e.message)}
+};
+async function follow(id){
+  $("bar").classList.remove("hide");
+  for(;;){
+    const x=await j(`/api/jobs/${id}`);$("bar").value=x.progress;
+    if(x.status==="done"){$("bar").classList.add("hide");say("Done."+(x.emailed_at?" Emailed to you.":""));return openResult(id)}
+    if(x.status==="failed"){$("bar").classList.add("hide");return say("Failed: "+(x.error||"unknown"))}
+    say(`${x.status==="queued"?"Queued":"Working"} — ${x.message||""} (${Math.round(x.progress*100)}%)`);
+    await sleep(1500);
+  }
+}
+function openResult(id,t){
+  const q=t?`?t=${encodeURIComponent(t)}`:"";
+  $("empty").classList.add("hide");if(!window.showSTL)return setTimeout(()=>openResult(id,t),200);window.showSTL(`/api/jobs/${id}/files/stl${q}`);
+  for(const e of["stl","glb","obj"]){const a=$(e);a.href=`/api/jobs/${id}/files/${e}${q}`;a.classList.remove("hide")}
+}
+init();
+</script>
+<script type="module">
+import * as THREE from "three";
+import {OrbitControls} from "./vendor/OrbitControls.js";
+import {STLLoader} from "./vendor/STLLoader.js";
+const host=document.getElementById("viewer");
+const renderer=new THREE.WebGLRenderer({antialias:true});host.appendChild(renderer.domElement);
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x0a0a0a);
+const camera=new THREE.PerspectiveCamera(35,1,0.1,5000);camera.up.set(0,0,1);   // STL is Z-up
+const controls=new OrbitControls(camera,renderer.domElement);controls.enableDamping=true;controls.autoRotate=true;controls.autoRotateSpeed=1.5;
+scene.add(new THREE.HemisphereLight(0xffffff,0x222233,1.2));
+const key=new THREE.DirectionalLight(0xffffff,2.2);scene.add(key);
+const grid=new THREE.GridHelper(300,30,0x444444,0x222222);grid.rotation.x=Math.PI/2;scene.add(grid);
+let mesh=null;
+function resize(){const w=host.clientWidth,h=host.clientHeight;if(!w||!h)return;renderer.setSize(w,h);camera.aspect=w/h;camera.updateProjectionMatrix()}
+new ResizeObserver(resize).observe(host);resize();
+window.showSTL=url=>new STLLoader().load(url,g=>{
+  if(mesh){scene.remove(mesh);mesh.geometry.dispose()}
+  g.computeVertexNormals();
+  mesh=new THREE.Mesh(g,new THREE.MeshStandardMaterial({color:0xc9ccd4,roughness:.55,metalness:.05}));
+  scene.add(mesh);g.computeBoundingBox();
+  const c=new THREE.Vector3();g.boundingBox.getCenter(c);const s=g.boundingBox.getSize(new THREE.Vector3()).length();
+  controls.target.copy(c);camera.position.set(c.x,c.y-s*1.3,c.z+s*.2);controls.update();
+});
+renderer.setAnimationLoop(()=>{key.position.copy(camera.position).add(new THREE.Vector3(60,0,80));controls.update();renderer.render(scene,camera)});
+</script>
+</body></html>

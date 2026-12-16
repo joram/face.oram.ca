@@ -1,0 +1,5 @@
+FROM nginx:alpine
+# nginx renders /etc/nginx/templates/*.template with env vars at start
+ENV API_UPSTREAM=face-api:8000
+COPY deploy/nginx.conf.template /etc/nginx/templates/default.conf.template
+COPY web /usr/share/nginx/html

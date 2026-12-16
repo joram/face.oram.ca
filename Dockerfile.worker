@@ -1,0 +1,30 @@
+# GPU worker: Hunyuan3D-2mv (shape only, fits 8 GB VRAM). Weights are baked in (~7 GB).
+# Run with:  docker run --gpus all --env-file worker.env joram87/face-worker
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 \
+    HF_HOME=/opt/hf U2NET_HOME=/opt/u2net HY3D_PATH=/opt/Hunyuan3D-2 \
+    NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates libgl1 libglib2.0-0 libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+
+RUN uv venv --python 3.12 /opt/venv
+ENV PATH=/opt/venv/bin:$PATH VIRTUAL_ENV=/opt/venv
+# torch cu128 wheels bundle the CUDA runtime and support Blackwell (sm_120)
+RUN uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+COPY worker/requirements.txt /tmp/requirements.txt
+RUN uv pip install -r /tmp/requirements.txt
+
+ARG HY3D_COMMIT=f8db63096c8282cb27354314d896feba5ba6ff8a
+RUN git clone https://github.com/Tencent-Hunyuan/Hunyuan3D-2.git $HY3D_PATH && git -C $HY3D_PATH checkout $HY3D_COMMIT
+
+# bake weights: multiview shape model (+ the shared VAE it pulls) and the background remover
+RUN python -c "from huggingface_hub import snapshot_download as d; d('tencent/Hunyuan3D-2mv', allow_patterns=['hunyuan3d-dit-v2-mv-turbo/*.yaml','hunyuan3d-dit-v2-mv-turbo/*.fp16.safetensors']); d('tencent/Hunyuan3D-2', allow_patterns=['hunyuan3d-vae-v2-0-turbo/*.yaml','hunyuan3d-vae-v2-0-turbo/*.fp16.safetensors'])" \
+    && python -c "from rembg import new_session; new_session()"
+
+WORKDIR /app
+COPY worker/worker.py .
+ENV HF_HUB_OFFLINE=1
+CMD ["python", "worker.py"]

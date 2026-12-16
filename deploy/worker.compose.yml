@@ -1,0 +1,15 @@
+# Laptop worker (NVIDIA GPU + nvidia-container-toolkit):  docker compose -f deploy/worker.compose.yml up
+# Secrets go in .env.worker at the repo root (gitignored).
+services:
+  face-worker:
+    image: joram87/face-worker:latest
+    restart: unless-stopped
+    env_file: ../.env.worker      # WORKER_API_KEY=…  SMTP_HOST=…  SMTP_USER=…  SMTP_PASS=…  SMTP_FROM=…
+    environment:
+      - API_URL=https://face.oram.ca
+      - PUBLIC_BASE_URL=https://face.oram.ca
+      - SMTP_STARTTLS=1
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, count: 1, capabilities: [gpu]}]

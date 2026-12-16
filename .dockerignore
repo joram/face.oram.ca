@@ -1,0 +1,7 @@
+.venv
+vendor
+data
+.git
+.env*
+*.jpeg
+__pycache__

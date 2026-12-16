@@ -1,0 +1,9 @@
+.venv/
+vendor/Hunyuan3D-2/
+data/
+.env*
+!.env.example
+*.jpeg
+__pycache__/
+.local/
+.env.worker

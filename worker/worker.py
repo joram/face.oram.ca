@@ -1,0 +1,176 @@
+"""GPU worker: claims jobs from the API (shared API key), runs Hunyuan3D-2mv, uploads results, emails the user."""
+import os, socket, smtplib, sys, tempfile, time, traceback, uuid
+from email.message import EmailMessage
+from pathlib import Path
+
+import numpy as np
+import requests
+
+HY3D = os.environ.get("HY3D_PATH", str(Path(__file__).resolve().parent.parent / "vendor" / "Hunyuan3D-2"))
+sys.path.insert(0, HY3D)
+
+API = os.environ.get("API_URL", "http://127.0.0.1:8001").rstrip("/")
+KEY = os.environ["WORKER_API_KEY"]
+PUBLIC_URL = os.environ.get("PUBLIC_BASE_URL", API).rstrip("/")
+WORKER_ID = os.environ.get("WORKER_ID", f"{socket.gethostname()}-{uuid.uuid4().hex[:6]}")
+POLL = float(os.environ.get("POLL_SECONDS", "3"))
+SMTP_HOST = os.environ.get("SMTP_HOST", "")
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "25"))
+SMTP_USER, SMTP_PASS = os.environ.get("SMTP_USER", ""), os.environ.get("SMTP_PASS", "")
+SMTP_FROM = os.environ.get("SMTP_FROM", "Face to 3D <noreply@localhost>")
+SMTP_STARTTLS = os.environ.get("SMTP_STARTTLS", "0") == "1"
+ATTACH_LIMIT = 20 * 1024 * 1024
+
+MODEL, SUBFOLDER = "tencent/Hunyuan3D-2mv", "hunyuan3d-dit-v2-mv-turbo"
+# Capture name (user's frame) -> Hunyuan view. Turning your head to YOUR left shows the camera
+# your RIGHT cheek, i.e. the model's "right" view, and vice versa. up/down have no model view.
+VIEW_OF = {"center": "front", "turn_left": "right", "turn_right": "left"}
+
+http = requests.Session()
+http.headers["X-API-Key"] = KEY
+
+
+class Lost(Exception):
+    """The API says this job is no longer ours."""
+
+
+def api(method, path, **kw):
+    r = http.request(method, f"{API}{path}", timeout=kw.pop("timeout", 60), **kw)
+    if r.status_code == 409:
+        raise Lost(path)
+    r.raise_for_status()
+    return r
+
+
+def report(job_id, progress, message):
+    api("POST", f"/api/worker/jobs/{job_id}/progress",
+        json={"worker_id": WORKER_ID, "progress": progress, "message": message})
+    print(f"[{job_id[:8]}] {progress:4.0%} {message}", flush=True)
+
+
+def write_stl(mesh, path, height_mm=100.0):
+    """STL for printing/CAD: Z-up, millimetres, bust ~height_mm tall, sitting on z=0."""
+    m = mesh.copy()
+    m.apply_transform(np.array([[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], float))
+    m.apply_scale(height_mm / float(m.extents[2]))
+    m.apply_translation([-m.centroid[0], -m.centroid[1], -m.bounds[0][2]])
+    m.export(str(path))
+
+
+def send_email(job, stl_path):
+    if not job.get("email"):
+        return False, "no email associated with session"
+    if not SMTP_HOST:
+        return False, "SMTP_HOST not configured"
+    link = f"{PUBLIC_URL}/?job={job['id']}&t={job['access_token']}"
+    msg = EmailMessage()
+    msg["Subject"], msg["From"], msg["To"] = "Your 3D face model is ready", SMTP_FROM, job["email"]
+    size = stl_path.stat().st_size
+    attach = size <= ATTACH_LIMIT
+    msg.set_content(
+        "Your 3D face model is ready.\n\n"
+        f"View and download it here:\n{link}\n\n"
+        + ("The STL file is attached (millimetres, about 100 mm tall)." if attach else
+           f"The STL is {size/1e6:.0f} MB, too large to attach; use the link above."))
+    if attach:
+        msg.add_attachment(stl_path.read_bytes(), maintype="model", subtype="stl", filename="face.stl")
+    try:
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30) as s:
+            if SMTP_STARTTLS:
+                s.starttls()
+            if SMTP_USER:
+                s.login(SMTP_USER, SMTP_PASS)
+            s.send_message(msg)
+        return True, None
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"[:300]
+
+
+class Engine:
+    def __init__(self):
+        import torch
+        from hy3dgen.rembg import BackgroundRemover
+        from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
+        self.torch = torch
+        self.rembg = BackgroundRemover()
+        self.pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+            MODEL, subfolder=SUBFOLDER, variant="fp16", use_safetensors=True, device="cuda")
+        self.pipe.enable_flashvdm()
+
+    def run(self, job, tmp: Path):
+        from PIL import Image
+        jid, params = job["id"], job["params"]
+        views = {}
+        names = [n for n in job["photos"] if n in VIEW_OF]
+        for i, name in enumerate(names):
+            report(jid, 0.03 + 0.12 * i / len(names), f"Downloading {name}")
+            p = tmp / f"{name}.png"
+            p.write_bytes(api("GET", f"/api/worker/jobs/{jid}/photos/{name}", params={"worker_id": WORKER_ID}).content)
+            report(jid, 0.05 + 0.12 * (i + .5) / len(names), f"Removing background: {name}")
+            views[VIEW_OF[name]] = self.rembg(Image.open(p).convert("RGB"))
+        image = views["front"] if len(views) == 1 else views
+        steps = int(params.get("steps", 5))
+
+        def cb(i, t, outputs):
+            report(jid, 0.2 + 0.6 * (i + 1) / steps, f"Diffusion step {i + 1}/{steps}")
+
+        report(jid, 0.2, f"Generating from {len(views)} view(s)")
+        with self.torch.inference_mode():
+            mesh = self.pipe(image=image, num_inference_steps=steps,
+                             octree_resolution=int(params.get("resolution", 320)), num_chunks=20000,
+                             generator=self.torch.manual_seed(1234), callback=cb, callback_steps=1)[0]
+        report(jid, 0.85, "Exporting meshes")
+        out = {"glb": tmp / "face.glb", "obj": tmp / "face.obj", "stl": tmp / "face.stl"}
+        mesh.export(str(out["glb"]))
+        mesh.export(str(out["obj"]))
+        write_stl(mesh, out["stl"])
+        self.torch.cuda.empty_cache()
+        return out
+
+
+def process(engine, job):
+    jid = job["id"]
+    with tempfile.TemporaryDirectory() as td:
+        out = engine.run(job, Path(td))
+        for i, (name, path) in enumerate(out.items()):
+            report(jid, 0.9 + 0.05 * i / len(out), f"Uploading {name}")
+            with open(path, "rb") as f:
+                api("PUT", f"/api/worker/jobs/{jid}/files/{name}", params={"worker_id": WORKER_ID},
+                    data=f, timeout=300)
+        report(jid, 0.96, "Emailing" if job.get("email") else "Finishing")
+        emailed, email_err = send_email(job, out["stl"])
+    api("POST", f"/api/worker/jobs/{jid}/finish",
+        json={"worker_id": WORKER_ID, "ok": True, "emailed": emailed, "email_error": email_err})
+    print(f"[{jid[:8]}] done; emailed={emailed} {email_err or ''}", flush=True)
+
+
+def main():
+    print(f"worker {WORKER_ID} loading model…", flush=True)
+    engine = Engine()
+    print(f"worker {WORKER_ID} ready, polling {API}", flush=True)
+    while True:
+        try:
+            r = api("POST", "/api/worker/claim", params={"worker_id": WORKER_ID})
+            if r.status_code == 204:
+                time.sleep(POLL)
+                continue
+            job = r.json()
+        except requests.RequestException as e:
+            print(f"claim failed: {e}", flush=True)
+            time.sleep(POLL * 2)
+            continue
+        try:
+            process(engine, job)
+        except Lost:
+            print(f"[{job['id'][:8]}] lost job, abandoning", flush=True)
+        except Exception as e:
+            traceback.print_exc()
+            try:
+                api("POST", f"/api/worker/jobs/{job['id']}/finish",
+                    json={"worker_id": WORKER_ID, "ok": False, "error": f"{type(e).__name__}: {e}"[:400]})
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    main()

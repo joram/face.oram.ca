@@ -1,0 +1,46 @@
+# Add to the `services:` block of ~/projects/nas/docker-compose.yml on saintNectaire,
+# add `face_pgdata:` under `volumes:`, and set FACE_WORKER_API_KEY in that directory's .env.
+# (face-web is the only thing exposed through traefik; the laptop worker talks to it at https://face.${BASE_URL}/api/worker/*)
+
+  face-postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: face
+      POSTGRES_PASSWORD: face
+      POSTGRES_DB: face
+    volumes:
+      - face_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U face -d face"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  face-api:
+    image: joram87/face-api:latest
+    container_name: face-api
+    depends_on:
+      face-postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    volumes:
+      - ${SERVICES_LOCAL_DIR}/face:/data
+    environment:
+      - DATABASE_URL=postgresql://face:face@face-postgres:5432/face
+      - WORKER_API_KEY=${FACE_WORKER_API_KEY}
+      - COOKIE_SECURE=1
+
+  face-web:
+    image: joram87/face-web:latest
+    container_name: face-web
+    depends_on:
+      - traefik
+      - face-api
+    restart: unless-stopped
+    environment:
+      - API_UPSTREAM=face-api:8000
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.face.rule=Host(`face.${BASE_URL}`)
+      - traefik.http.services.face.loadbalancer.server.port=80

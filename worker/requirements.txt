@@ -1,0 +1,19 @@
+# torch is installed separately from the cu128 index (see Dockerfile.worker / `make venv`)
+diffusers<0.36
+transformers<5
+accelerate
+einops
+opencv-python-headless
+numpy
+omegaconf
+tqdm
+trimesh
+pymeshlab
+pygltflib
+xatlas
+rembg
+onnxruntime
+safetensors
+huggingface_hub
+pillow
+requests
