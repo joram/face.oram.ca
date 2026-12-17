@@ -1,0 +1,30 @@
+{
+ "seed3": [
+  55,
+  "Smoother face and fewer hair fragments than v1, but eyes still closed and the identity drifts; this is mostly the luck of the seed (v2 and v3 differ from v1 by as much as any real change)."
+ ],
+ "steps8": [
+  52,
+  "Marginally cleaner forehead and fewer fragments; otherwise the same face as v1."
+ ],
+ "ens5_320": [
+  66,
+  "Clearly the cleanest: one solid watertight shape, no floating bits, steady nose, beard shows as stubble. Hair becomes a solid mass instead of strands, eyes still closed."
+ ],
+ "ens5_384": [
+  66,
+  "Same as ens5_320 with finer detail, but faint stair-step aliasing on the cheeks and forehead."
+ ],
+ "ens9_320": [
+  65,
+  "As clean as the 5-member ensemble, slightly softer around the nose; nine members are not better than five."
+ ],
+ "ens5_flame": [
+  58,
+  "Eyes gain lids, but the mouth becomes a flat detached patch proud of the beard: visibly broken. Worse overall than the plain ensemble."
+ ],
+ "ens5_flame_eyes": [
+  70,
+  "Best so far: eyelids and brow definition appear, no mouth artifact, no tearing, rest identical to v7. Still generic (the FLAME shape is a smoothed average), but reads as a person with open-ish eyes."
+ ]
+}

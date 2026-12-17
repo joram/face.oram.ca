@@ -81,8 +81,8 @@ def fit_silhouette(view, Vs, ymin, ymax):
     return (yaw, s / k, tx / k, ty / k), 1 - best.fun
 
 
-def view_colours(view, p, P, Nn, k):
-    """per-vertex colour and weight (visibility * facing) from one view, sampled at scale k"""
+def view_parts(view, p, P, Nn, k):
+    """per-vertex colour, visibility*edge weight and facing cosine from one view, sampled at scale k"""
     img, mask, edge = view.at(k)
     H, W = mask.shape
     yaw, s, tx, ty = p
@@ -94,10 +94,16 @@ def view_colours(view, p, P, Nn, k):
     zb = ndimage.maximum_filter(zb, size=3 if k < 1 else 5)
     uc, vc = np.clip(ui, 0, W - 1), np.clip(vi, 0, H - 1)
     vis = ins & (z >= zb[vc, uc] - 0.02)
-    w = np.where(vis, np.clip(nz, 0, 1) ** 3, 0.0) * np.clip(edge[vc, uc] / (12 * k + 1e-6), 0, 1)
+    base = np.where(vis, 1.0, 0.0) * np.clip(edge[vc, uc] / (12 * k + 1e-6), 0, 1)
     uu, vv = np.clip(u, 0, W - 1), np.clip(v, 0, H - 1)
     col = np.stack([ndimage.map_coordinates(img[..., c], [vv, uu], order=1, mode="nearest") for c in range(3)], 1)
-    return col, w
+    return col, base, np.clip(nz, 0, 1)
+
+
+def view_colours(view, p, P, Nn, k):
+    """per-vertex colour and weight (visibility * facing^3 * edge falloff) from one view"""
+    col, base, nz = view_parts(view, p, P, Nn, k)
+    return col, base * nz ** 3
 
 
 def colour_error(vA, pA, vB, pB, P, Nn, k):
@@ -133,7 +139,7 @@ def refine(view, ref, Pf, Nf, k):
     return {"before": round(e0, 4), "after": round(e0, 4), "overlap": n}
 
 
-def texture_mesh(mesh, views, log=lambda m: None, head_frac=0.55, do_refine=True):
+def texture_mesh(mesh, views, log=lambda m: None, head_frac=0.55, do_refine=True, sharp=0.0, variants=()):
     """mesh: trimesh in the Hunyuan frame. views: list of View. Returns (vertex-coloured Trimesh, info)."""
     V = np.asarray(mesh.vertices, float); N = np.asarray(mesh.vertex_normals, float)
     ymin, ymax = V[:, 1].min(), V[:, 1].max()
@@ -176,27 +182,36 @@ def texture_mesh(mesh, views, log=lambda m: None, head_frac=0.55, do_refine=True
             g = cols[centre.name][both].mean(0) / np.maximum(cols[v.name][both].mean(0), 1e-3)
             cols[v.name] = np.clip(cols[v.name] * g, 0, 1)
     fade = np.clip((V[:, 1] - (cut - 0.14 * (ymax - ymin))) / (0.14 * (ymax - ymin)), 0, 1)   # 1 on the head, 0 well below the chin
-    wsum = sum(ws[v.name] for v in views) * fade
-    col = sum(cols[v.name] * (ws[v.name] * fade)[:, None] for v in views) / np.maximum(wsum, 1e-9)[:, None]
-
     # shirt colour: median of the centre photo's lower torso
     img, mask, _ = centre.at(1.0)
     H, W = mask.shape
     box = np.zeros_like(mask); box[int(.78 * H):int(.95 * H), int(.3 * W):int(.7 * W)] = True
     shirt = np.median(img[box & mask], axis=0) if (box & mask).sum() > 100 else np.array([0.55, 0.55, 0.55])
+    Wm = np.stack([ws[v.name] * fade for v in views], 1)                # (n_vertices, n_views)
+    Cm = np.stack([cols[v.name] for v in views], 1)                     # (n_vertices, n_views, 3)
 
-    seen = (wsum > 1e-3) & headm
-    out = np.tile(shirt, (len(V), 1))
-    if seen.any():
-        out[seen] = col[seen]
-        unseen_head = headm & ~seen
-        if unseen_head.any():
-            _, j = cKDTree(V[seen]).query(V[unseen_head]); out[unseen_head] = col[seen][j]
-        a = np.clip(wsum / 0.25, 0, 1)[:, None] * (~headm)[:, None]       # below the chin: photo colour only where well seen
-        out = np.where((~headm)[:, None], a * col + (1 - a) * shirt, out)
-    info["seen_head"] = round(float(seen.sum() / max(headm.sum(), 1)), 3)
-    rgba = np.concatenate([np.clip(out, 0, 1) * 255, np.full((len(V), 1), 255)], 1).astype(np.uint8)
-    return trimesh.Trimesh(V, mesh.faces, vertex_colors=rgba, process=False), info
+    def blend(sh):
+        w = Wm
+        if sh > 0:                                                      # winner-take-most: the best-facing view dominates (sharper, less ghosting)
+            w = Wm * (Wm / np.maximum(Wm.max(1, keepdims=True), 1e-9)) ** sh
+        wsum = w.sum(1)
+        col = (Cm * w[..., None]).sum(1) / np.maximum(wsum, 1e-9)[:, None]
+        seen = (wsum > 1e-3) & headm
+        out = np.tile(shirt, (len(V), 1))
+        if seen.any():
+            out[seen] = col[seen]
+            unseen_head = headm & ~seen
+            if unseen_head.any():
+                _, j = cKDTree(V[seen]).query(V[unseen_head]); out[unseen_head] = col[seen][j]
+            a = np.clip(wsum / 0.25, 0, 1)[:, None] * (~headm)[:, None]  # below the chin: photo colour only where well seen
+            out = np.where((~headm)[:, None], a * col + (1 - a) * shirt, out)
+        rgba = np.concatenate([np.clip(out, 0, 1) * 255, np.full((len(V), 1), 255)], 1).astype(np.uint8)
+        return trimesh.Trimesh(V, mesh.faces, vertex_colors=rgba, process=False), float(seen.sum() / max(headm.sum(), 1))
+
+    info["variants"] = {sh: blend(sh)[0] for sh in variants}
+    out_mesh, seen_frac = blend(sharp)
+    info["seen_head"] = round(seen_frac, 3)
+    return out_mesh, info
 
 
 def views_from_files(photos, meta=None):

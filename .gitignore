@@ -8,3 +8,6 @@ __pycache__/
 .local/
 .env.worker
 web/vendor/mediapipe/
+iterations/**/*.stl
+iterations/**/*.glb
+iterations/**/*.ply
