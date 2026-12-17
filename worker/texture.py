@@ -10,7 +10,7 @@ head turn in the person's frame (yaw > 0 = turned to THEIR left), the same sign 
 """
 import numpy as np
 import trimesh
-from scipy import ndimage, optimize
+from scipy import ndimage, optimize, sparse
 from scipy.spatial import cKDTree
 
 DEFAULT_YAW = {"center": 0, "turn_left": 50, "turn_right": -50,
@@ -139,13 +139,92 @@ def refine(view, ref, Pf, Nf, k):
     return {"before": round(e0, 4), "after": round(e0, 4), "overlap": n}
 
 
-def texture_mesh(mesh, views, log=lambda m: None, head_frac=0.55, do_refine=True, sharp=0.0, variants=()):
-    """mesh: trimesh in the Hunyuan frame. views: list of View. Returns (vertex-coloured Trimesh, info)."""
+def _smooth(A, c, w, iters):
+    """masked mesh smoothing: average over the 1-ring `iters` times, counting only vertices that carry data (w)"""
+    num, den = c * w[:, None], w.copy()
+    for _ in range(iters):
+        num, den = A @ num, A @ den
+    return num / np.maximum(den, 1e-9)[:, None]
+
+
+def _multiband(A, C, BASE, NZ, p=3.0, sh=20.0, it=12):
+    """low band: facing-weighted average of mesh-smoothed colours (consistent exposure, no ghost edges);
+    high band: detail residual (colour - its own smooth) from the best-facing view only"""
+    w = BASE * NZ ** p
+    s = w.sum(1)
+    LF = np.stack([_smooth(A, C[:, i], BASE[:, i], it) for i in range(C.shape[1])], 1)
+    low = (LF * w[..., None]).sum(1) / np.maximum(s, 1e-9)[:, None]
+    wb = w * (w / np.maximum(w.max(1, keepdims=True), 1e-9)) ** sh
+    hf = ((C - LF) * wb[..., None]).sum(1) / np.maximum(wb.sum(1), 1e-9)[:, None]
+    return np.clip(low + hf, 0, 1), s
+
+
+def _splat(V, idx, col, view, k):
+    """render per-vertex colours into a view's camera at scale k (z-buffered point splat, holes filled)"""
+    img, mask, _ = view.at(k)
+    H, W = mask.shape
+    u, v, z, _ = project(V[idx], None, view.p[0], view.p[1] * k, view.p[2] * k, view.p[3] * k)
+    ui, vi = np.round(u).astype(int), np.round(v).astype(int)
+    ok = (ui >= 0) & (ui < W) & (vi >= 0) & (vi < H)
+    zb = np.full((H, W), -np.inf)
+    np.maximum.at(zb, (vi[ok], ui[ok]), z[ok])
+    top = ok & (z >= zb[np.clip(vi, 0, H - 1), np.clip(ui, 0, W - 1)] - 0.01)
+    acc, cnt = np.zeros((H, W, 3)), np.zeros((H, W))
+    for c in range(3):
+        np.add.at(acc[..., c], (vi[top], ui[top]), col[top, c])
+    np.add.at(cnt, (vi[top], ui[top]), 1)
+    cov = ndimage.binary_fill_holes(ndimage.binary_closing(cnt > 0, iterations=2))
+    ind = ndimage.distance_transform_edt(cnt == 0, return_distances=False, return_indices=True)
+    out = (acc / np.maximum(cnt, 1)[..., None])[ind[0], ind[1]]
+    return out, cov, img, mask
+
+
+def _flow_align(views, V, N, headm, C, BASE, NZ, GAIN, A, max_px=10.0):
+    """warp every photo onto the consensus of the OTHER views (Farneback optical flow on the face, smoothed and
+    limited to max_px), so eyes, brows and nose land on the same surface point in every view. Returns re-sampled colours."""
+    import cv2
+    out = []
+    for i in range(len(views)):
+        others = [j for j in range(len(views)) if j != i]
+        cons, ws = _multiband(A, C[:, others], BASE[:, others], NZ[:, others])
+        sel = np.where(headm & (ws > 1e-3) & (BASE[:, i] > .5) & (NZ[:, i] > .4))[0]
+        if len(sel) < 500:
+            out.append(C[:, i]); continue
+        R, cov, img, mask = _splat(V, sel, cons[sel], views[i], 0.5)
+        both = cov & mask
+        if both.sum() < 500:
+            out.append(C[:, i]); continue
+        R = np.clip(R * (img[both].mean(0) / np.maximum(R[both].mean(0), 1e-3)), 0, 1)
+        flow = cv2.calcOpticalFlowFarneback((R.mean(2) * 255).astype(np.uint8), (img.mean(2) * 255).astype(np.uint8),
+                                            None, 0.5, 4, 25, 5, 7, 1.5, 0)
+        reg = ndimage.gaussian_filter((both & ndimage.binary_erosion(mask, iterations=6)).astype(float), 6)
+        flow = ndimage.gaussian_filter(flow, (6, 6, 0)) * reg[..., None]
+        mag = np.hypot(flow[..., 0], flow[..., 1])
+        flow *= np.minimum(1, max_px / np.maximum(mag, 1e-6))[..., None]
+        v = views[i]
+        Hf, Wf = v.mask.shape
+        kx, ky = Wf / flow.shape[1], Hf / flow.shape[0]
+        fu = ndimage.zoom(flow[..., 0], (ky, kx), order=1)[:Hf, :Wf] * kx
+        fv = ndimage.zoom(flow[..., 1], (ky, kx), order=1)[:Hf, :Wf] * ky
+        yy, xx = np.mgrid[0:Hf, 0:Wf].astype(np.float32)
+        warped = np.stack([ndimage.map_coordinates(v.img[..., c], [yy + fv, xx + fu], order=1, mode="nearest")
+                           for c in range(3)], -1)
+        wv = View(v.name, warped, v.mask, 0.0)
+        wv.p = v.p
+        col, _, _ = view_parts(wv, v.p, V, N, 1.0)
+        out.append(np.clip(col * GAIN[i], 0, 1))
+    return np.stack(out, 1)
+
+
+def texture_mesh(mesh, views, log=lambda m: None, head_frac=0.55, do_refine=True, sharp=0.0, variants=(),
+                 method="flow_multiband"):
+    """mesh: trimesh in the Hunyuan frame. views: list of View. Returns (vertex-coloured Trimesh, info).
+    method: "flow_multiband" (flow-registered two-band blend; falls back to "avg" on failure) or "avg"."""
     V = np.asarray(mesh.vertices, float); N = np.asarray(mesh.vertex_normals, float)
     ymin, ymax = V[:, 1].min(), V[:, 1].max()
     cut = ymax - head_frac * (ymax - ymin)
     Vs = V[::5]
-    info = {"views": {}}
+    info = {"views": {}, "method": method}
 
     log("Texture: fitting cameras to silhouettes")
     for v in views:
@@ -171,45 +250,63 @@ def texture_mesh(mesh, views, log=lambda m: None, head_frac=0.55, do_refine=True
             done.append(v)
 
     log("Texture: projecting photos")
-    cols, ws = {}, {}
-    for v in views:
-        cols[v.name], ws[v.name] = view_colours(v, v.p, V, N, 1.0)
-    # exposure: match each view's overall tone to the centre view where they overlap on the face
+    parts = [view_parts(v, v.p, V, N, 1.0) for v in views]
+    C = np.stack([p_[0] for p_ in parts], 1)                            # (n_vertices, n_views, 3)
+    BASE = np.stack([p_[1] for p_ in parts], 1)                         # visibility * edge falloff
+    NZ = np.stack([p_[2] for p_ in parts], 1)                           # facing cosine
+    W3 = BASE * NZ ** 3
     headm = V[:, 1] > cut
-    for v in views[1:]:
-        both = headm & (ws[centre.name] > 0.15) & (ws[v.name] > 0.15)
+    GAIN = np.ones((len(views), 3))                                     # match each view's tone to the centre view on the face
+    for i in range(1, len(views)):
+        both = headm & (W3[:, 0] > 0.15) & (W3[:, i] > 0.15)
         if both.sum() > 300:
-            g = cols[centre.name][both].mean(0) / np.maximum(cols[v.name][both].mean(0), 1e-3)
-            cols[v.name] = np.clip(cols[v.name] * g, 0, 1)
+            GAIN[i] = C[both, 0].mean(0) / np.maximum(C[both, i].mean(0), 1e-3)
+            C[:, i] = np.clip(C[:, i] * GAIN[i], 0, 1)
     fade = np.clip((V[:, 1] - (cut - 0.14 * (ymax - ymin))) / (0.14 * (ymax - ymin)), 0, 1)   # 1 on the head, 0 well below the chin
     # shirt colour: median of the centre photo's lower torso
     img, mask, _ = centre.at(1.0)
     H, W = mask.shape
     box = np.zeros_like(mask); box[int(.78 * H):int(.95 * H), int(.3 * W):int(.7 * W)] = True
     shirt = np.median(img[box & mask], axis=0) if (box & mask).sum() > 100 else np.array([0.55, 0.55, 0.55])
-    Wm = np.stack([ws[v.name] * fade for v in views], 1)                # (n_vertices, n_views)
-    Cm = np.stack([cols[v.name] for v in views], 1)                     # (n_vertices, n_views, 3)
 
-    def blend(sh):
-        w = Wm
-        if sh > 0:                                                      # winner-take-most: the best-facing view dominates (sharper, less ghosting)
-            w = Wm * (Wm / np.maximum(Wm.max(1, keepdims=True), 1e-9)) ** sh
-        wsum = w.sum(1)
-        col = (Cm * w[..., None]).sum(1) / np.maximum(wsum, 1e-9)[:, None]
+    def finish(col, wsum):
         seen = (wsum > 1e-3) & headm
         out = np.tile(shirt, (len(V), 1))
         if seen.any():
             out[seen] = col[seen]
             unseen_head = headm & ~seen
-            if unseen_head.any():
+            if unseen_head.any():                                       # head vertices no photo sees: nearest seen colour
                 _, j = cKDTree(V[seen]).query(V[unseen_head]); out[unseen_head] = col[seen][j]
             a = np.clip(wsum / 0.25, 0, 1)[:, None] * (~headm)[:, None]  # below the chin: photo colour only where well seen
             out = np.where((~headm)[:, None], a * col + (1 - a) * shirt, out)
         rgba = np.concatenate([np.clip(out, 0, 1) * 255, np.full((len(V), 1), 255)], 1).astype(np.uint8)
         return trimesh.Trimesh(V, mesh.faces, vertex_colors=rgba, process=False), float(seen.sum() / max(headm.sum(), 1))
 
-    info["variants"] = {sh: blend(sh)[0] for sh in variants}
-    out_mesh, seen_frac = blend(sharp)
+    def avg(sh):
+        w = (W3 * fade[:, None])
+        if sh > 0:                                                      # winner-take-most: best-facing view dominates
+            w = w * (w / np.maximum(w.max(1, keepdims=True), 1e-9)) ** sh
+        wsum = w.sum(1)
+        return finish((C * w[..., None]).sum(1) / np.maximum(wsum, 1e-9)[:, None], wsum)
+
+    if method == "flow_multiband" and len(views) >= 3:
+        try:
+            log("Texture: registering photos with optical flow")
+            e = mesh.edges
+            A = sparse.coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(len(V), len(V))).tocsr()
+            A = A + A.T + sparse.eye(len(V))
+            Cw = _flow_align(views, V, N, headm, C, BASE, NZ, GAIN, A)
+            log("Texture: blending (low band averaged, detail from the best view)")
+            col, s = _multiband(A, Cw, BASE, NZ)
+            out_mesh, seen_frac = finish(col, s * fade)
+        except Exception as ex:                                         # never lose the texture over the fancy path
+            import traceback; traceback.print_exc()
+            info["method"] = "avg (flow failed: %s)" % ex
+            out_mesh, seen_frac = avg(sharp)
+    else:
+        info["method"] = "avg"
+        info["variants"] = {sh: avg(sh)[0] for sh in variants}
+        out_mesh, seen_frac = avg(sharp)
     info["seen_head"] = round(seen_frac, 3)
     return out_mesh, info
 

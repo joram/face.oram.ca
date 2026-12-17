@@ -1,0 +1,8 @@
+{"baseline_avg":[50,"Pinned. Eyes smeared, a dark streak at the nose tip, soft overall."],
+ "winner_sh10":[40,"Sharper in spots but double-eye ghosting, torn seams at the nose bridge; the automatic detail score was rewarding the seams."],
+ "flow_avg":[66,"First real gain: eyes read as eyes, skin is coherent, the face looks like the person; nose streak milder."],
+ "flow_multiband":[72,"Best simple version: defined eyes and brows, real shading on nose and cheeks; slightly rougher skin than flow_avg."],
+ "flow_mb_it2":[71,"Indistinguishable from flow_multiband; the second pass does not pay for its cost."],
+ "flow_mb_px16":[70,"No visible change from a larger flow limit (not rendered separately; automatic score 70)."],
+ "flow_mb_clean":[73,"Marginally smoother nose; otherwise the same as flow_multiband. Within noise."],
+ "flow_mb_it2_clean":[72,"Same as the others; nothing gained by combining them."]}

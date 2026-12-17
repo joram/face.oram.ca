@@ -109,7 +109,9 @@ def full_mesh(fn):
     a = (np.clip(w / .25, 0, 1) * (~headm))[:, None]; out = np.where((~headm)[:, None], a * col + (1 - a) * SHIRT, out)
     return np.clip(out, 0, 1)
 
+VIS = json.loads((outdir / "visual.json").read_text()) if (outdir / "visual.json").exists() else {}
 def save(ver, name, desc, params, col, e, sh, score, parent, note):
+    vis = VIS.get(name); note = (f"**Visual rating: {vis[0]} / 100** — {vis[1]}" if vis else note)
     lin = np.where(col <= .04045, col / 12.92, ((col + .055) / 1.055) ** 2.4)
     glb = trimesh.Trimesh(V, mesh.faces, vertex_colors=np.concatenate([lin * 255, np.full((n, 1), 255)], 1).round().astype(np.uint8), process=False)
     glb.export(str(outdir / f"v{ver}_{name}.glb"), include_normals=True)
@@ -136,7 +138,7 @@ Leave-one-view-out: colours are built from six views, the mesh is rendered from 
 - error = mean |blur(render) - blur(photo)| on the face region after a per-channel gain (lower is better): **{e:.4f}**
 - detail correlation = correlation between the high-frequency band (image minus its 2 px blur) of the render and of the photo (higher is better; seams and noise do not count): **{sh:.3f}**
 
-score = 50 + 25 * log2(err_baseline / err) + 25 * log2(corr / corr_baseline), clipped to 0..100.
+score = 50 + 25 * log2(err_baseline / err) + 1500 * (corr - corr_baseline) (the correlation term limited to +-40), clipped to 0..100.
 
 ## Notes
 {note}
@@ -146,35 +148,47 @@ import cv2
 class _V:                                                                        # a View whose image has been replaced (flow-warped)
     def __init__(self, v, img): self.img, self.mask, self.k = img, v.mask, v.k; self._res = {}
     at = texture.View.at
-def flow_align_colours(idx, inner, max_px=10.0):
-    """for each view i in idx: warp its photo onto the consensus of the other views in idx (Farneback flow on the face), return re-sampled colours"""
-    out = {}
-    for i in idx:
-        others = [j for j in idx if j != i]; kk = [idx.index(j) for j in others]
-        cons, ws = inner(C[:, others], BASE[:, others], NZ[:, others])
-        sel = np.where(headm & (ws > 1e-3) & (BASE[:, i] > .5) & (NZ[:, i] > .4))[0]
-        R, cov, img, mask = splat(sel, cons[sel], views[i], 0.5)
-        g = img[cov & mask].mean(0) / np.maximum(R[cov & mask].mean(0), 1e-3); R = np.clip(R * g, 0, 1)
-        gr = (R.mean(2) * 255).astype(np.uint8); gp = (img.mean(2) * 255).astype(np.uint8)
-        flow = cv2.calcOpticalFlowFarneback(gr, gp, None, 0.5, 4, 25, 5, 7, 1.5, 0)
-        reg = ndimage.gaussian_filter((cov & mask & ndimage.binary_erosion(mask, iterations=6)).astype(float), 6)
-        flow = ndimage.gaussian_filter(flow, (6, 6, 0)) * reg[..., None]
-        mag = np.hypot(flow[..., 0], flow[..., 1]); flow *= np.minimum(1, max_px / np.maximum(mag, 1e-6))[..., None]
-        v = views[i]; Hf, Wf = v.mask.shape; kx, ky = Wf / flow.shape[1], Hf / flow.shape[0]
-        fu = ndimage.zoom(flow[..., 0], (ky, kx), order=1) * kx; fv = ndimage.zoom(flow[..., 1], (ky, kx), order=1) * ky
-        yy, xx = np.mgrid[0:Hf, 0:Wf].astype(np.float32)
-        warped = np.stack([ndimage.map_coordinates(v.img[..., c], [yy + fv[:Hf, :Wf], xx + fu[:Hf, :Wf]], order=1, mode="nearest") for c in range(3)], -1)
-        col, _, _ = texture.view_parts(_V(v, warped), v.p, V, Nn, 1.0)
-        out[i] = np.clip(col * GAIN[i], 0, 1)
-    return out
-def flow_candidate(inner_name, **kw):
+def flow_align_colours(idx, inner, max_px=10.0, passes=1):
+    """for each view i in idx: warp its photo onto the consensus of the other views in idx (Farneback flow on the face), return re-sampled colours.
+    passes > 1: later passes build the consensus from the already-warped colours of the other views."""
+    cur = {j: C[:, j] for j in idx}
+    for _ in range(passes):
+        new = {}
+        for i in idx:
+            others = [j for j in idx if j != i]
+            cons, ws = inner(np.stack([cur[j] for j in others], 1), BASE[:, others], NZ[:, others])
+            sel = np.where(headm & (ws > 1e-3) & (BASE[:, i] > .5) & (NZ[:, i] > .4))[0]
+            R, cov, img, mask = splat(sel, cons[sel], views[i], 0.5)
+            g = img[cov & mask].mean(0) / np.maximum(R[cov & mask].mean(0), 1e-3); R = np.clip(R * g, 0, 1)
+            gr = (R.mean(2) * 255).astype(np.uint8); gp = (img.mean(2) * 255).astype(np.uint8)
+            flow = cv2.calcOpticalFlowFarneback(gr, gp, None, 0.5, 4, 25, 5, 7, 1.5, 0)
+            reg = ndimage.gaussian_filter((cov & mask & ndimage.binary_erosion(mask, iterations=6)).astype(float), 6)
+            flow = ndimage.gaussian_filter(flow, (6, 6, 0)) * reg[..., None]
+            mag = np.hypot(flow[..., 0], flow[..., 1]); flow *= np.minimum(1, max_px / np.maximum(mag, 1e-6))[..., None]
+            v = views[i]; Hf, Wf = v.mask.shape; kx, ky = Wf / flow.shape[1], Hf / flow.shape[0]
+            fu = ndimage.zoom(flow[..., 0], (ky, kx), order=1) * kx; fv = ndimage.zoom(flow[..., 1], (ky, kx), order=1) * ky
+            yy, xx = np.mgrid[0:Hf, 0:Wf].astype(np.float32)
+            warped = np.stack([ndimage.map_coordinates(v.img[..., c], [yy + fv[:Hf, :Wf], xx + fu[:Hf, :Wf]], order=1, mode="nearest") for c in range(3)], -1)
+            col, _, _ = texture.view_parts(_V(v, warped), v.p, V, Nn, 1.0)
+            new[i] = np.clip(col * GAIN[i], 0, 1)
+        cur = new
+    return cur
+def despeckle(col, thr=0.10):
+    """vertices whose colour jumps away from their mesh neighbourhood (a view mis-sampled there) take the neighbourhood colour"""
+    sm = smooth(col, np.ones(len(col)), 3); dev = np.abs(col - sm).max(1)
+    out = col.copy(); m = headm & (dev > thr); out[m] = sm[m]; return out
+def flow_candidate(inner_name, px=10.0, passes=1, clean=False):
     inner = lambda C_, B_, N_: CANDIDATES[inner_name][0](C_, B_, N_, None)
     def f(C_, B_, N_, ix):
-        ix = list(ix); warped = flow_align_colours(ix, inner)
-        Cw = np.stack([warped[i] for i in ix], 1)
-        return CANDIDATES[inner_name][0](Cw, B_, N_, ix)
+        ix = list(ix); warped = flow_align_colours(ix, inner, px, passes)
+        col, ws = CANDIDATES[inner_name][0](np.stack([warped[i] for i in ix], 1), B_, N_, ix)
+        return (despeckle(col) if clean else col), ws
     return f
 CANDIDATES["flow_multiband"] = (flow_candidate("multiband_sh20"), "Dense-flow registration then multiband: each photo is warped (Farneback optical flow at half resolution, smoothed, limited to 10 px) onto the consensus render of the OTHER views, inside the face region, so features such as eyes, brows and nose land on the same surface point in every view; then the multiband (v8) blend is applied to the warped colours.", {"flow_px_max": 10, "inner": "multiband_sh20"})
+CANDIDATES["flow_mb_it2"] = (flow_candidate("multiband_sh20", passes=2), "flow_multiband with two flow passes: the second pass warps each photo onto a consensus built from the already-warped colours of the other views.", {"flow_px_max": 10, "passes": 2})
+CANDIDATES["flow_mb_px16"] = (flow_candidate("multiband_sh20", px=16.0), "flow_multiband with the flow displacement limit raised from 10 to 16 px (half-resolution pixels), to catch larger misalignments.", {"flow_px_max": 16, "passes": 1})
+CANDIDATES["flow_mb_clean"] = (flow_candidate("multiband_sh20", clean=True), "flow_multiband followed by an outlier despeckle: vertices whose colour differs by more than 0.10 (any channel) from their 3-ring mesh neighbourhood are replaced by the neighbourhood colour (fixes isolated mis-sampled spots such as the nose tip).", {"flow_px_max": 10, "despeckle_thr": 0.10})
+CANDIDATES["flow_mb_it2_clean"] = (flow_candidate("multiband_sh20", passes=2, clean=True), "Two flow passes plus the outlier despeckle.", {"flow_px_max": 10, "passes": 2, "despeckle_thr": 0.10})
 CANDIDATES["flow_avg"] = (flow_candidate("baseline_avg"), "Dense-flow registration (as flow_multiband) followed by the plain facing-weighted average of v1.", {"flow_px_max": 10, "inner": "baseline_avg"})
 
 if __name__ == "__main__":
@@ -182,6 +196,6 @@ if __name__ == "__main__":
     results = {}
     for a in sys.argv[5:]:
         name, _, ver = a.partition(":"); fn, desc, params = CANDIDATES[name]
-        e, sh = evaluate(fn); score = float(np.clip(50 + 25 * np.log2(base_e / e) + 25 * np.log2(sh / base_sh), 0, 100))
+        e, sh = evaluate(fn); score = float(np.clip(50 + 25 * np.log2(base_e / e) + float(np.clip(1500 * (sh - base_sh), -40, 40)), 0, 100))
         print(f"v{ver} {name:16s} err {e:.4f} ({base_e/e:.2f}x)  corr {sh:.3f}  score {score:.1f}", flush=True)
         save(ver, name, desc, params, full_mesh(fn), e, sh, score, "v1 baseline" if name != "baseline_avg" else "-", "")
