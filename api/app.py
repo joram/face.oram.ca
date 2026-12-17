@@ -193,7 +193,7 @@ async def put_photo(name: str, request: Request, job=Depends(own_job), x_capture
         img = Image.open(io.BytesIO(raw)).convert("RGB")   # re-encoding also strips metadata
     except Exception:
         raise HTTPException(400, "not a valid image")
-    img.thumbnail((1536, 1536))
+    img.thumbnail((2560, 2560))
     path = job_dir(job) / "photos" / f"{name}.png"
     path.parent.mkdir(parents=True, exist_ok=True)
     img.save(path)

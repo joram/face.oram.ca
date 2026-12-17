@@ -42,7 +42,7 @@ progress{width:100%;height:10px}input[type=email]{background:#222;color:#eee;bor
     <button id="start">Start guided capture</button>
     <button id="go" class="hide">Make 3D model</button>
     <label>Quality <select id="quality">
-      <option value="5,256,1">Fast</option><option value="5,320,1" selected>Better</option>
+      <option value="5,256,1">Fast</option><option value="5,320,1" selected>Better</option><option value="5,384,1">Best (slower)</option>
     </select></label>
   </div>
   <progress id="bar" class="hide" max="1" value="0"></progress>
@@ -80,7 +80,7 @@ for(const s of STEPS){const d=document.createElement("div");d.innerHTML=`<span>$
 async function init(){
   await j("/api/session",{method:"POST"});
   const me=await j("/api/session"); if(me.email)$("email").value=me.email;
-  try{await (async()=>{const s=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:1920},height:{ideal:1080}},audio:false});$("cam").srcObject=s})();say("Ready. Loading face tracking…");import("./capture.js").then(m=>m.createTracker($("cam"))).then(t=>{tracker=t;say("Ready — guided capture on.")}).catch(e=>{console.warn("face tracking unavailable",e);say("Ready (timer capture; face tracking unavailable).")})}
+  try{await (async()=>{const s=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:2560},height:{ideal:1440}},audio:false});$("cam").srcObject=s})();say("Ready. Loading face tracking…");import("./capture.js").then(m=>m.createTracker($("cam"))).then(t=>{tracker=t;say("Ready — guided capture on.")}).catch(e=>{console.warn("face tracking unavailable",e);say("Ready (timer capture; face tracking unavailable).")})}
   catch(e){say("Camera error: "+e.message)}
   const p=new URLSearchParams(location.search);
   if(p.get("job"))return openResult(p.get("job"),p.get("t"));
@@ -90,7 +90,7 @@ async function init(){
 $("saveEmail").onclick=async()=>{try{await j("/api/session/email",{method:"PUT",headers:{"content-type":"application/json"},body:JSON.stringify({email:$("email").value})});say("Email saved.")}catch(e){say("Email not saved: "+e.message)}};
 
 function snapshot(){const v=$("cam"),c=$("snap");c.width=v.videoWidth;c.height=v.videoHeight;c.getContext("2d").drawImage(v,0,0);   // un-mirrored for the model
-  return new Promise(r=>c.toBlob(r,"image/png"))}
+  return new Promise(r=>c.toBlob(r,"image/jpeg",0.95))}
 
 let tracker=null;
 // guided-capture targets. yaw > 0 = person turned to THEIR left (the preview is mirrored, so that is screen-left).
@@ -126,7 +126,7 @@ function hud(s,p,iss){
   $("gm").style.left=p?Math.max(0,Math.min(100,pos(p[t.axis])))+"%":"50%";
   $("hint").textContent=!p?"I can't see your face":iss.join(" · ")||(reached(s,p)?"Hold…":"");
 }
-async function toBlob(bmp){const c=$("snap");c.width=bmp.width;c.height=bmp.height;c.getContext("2d").drawImage(bmp,0,0);return new Promise(r=>c.toBlob(r,"image/png"))}
+async function toBlob(bmp){const c=$("snap");c.width=bmp.width;c.height=bmp.height;c.getContext("2d").drawImage(bmp,0,0);return new Promise(r=>c.toBlob(r,"image/jpeg",0.95))}
 function score(s,p){let sc=Math.log(1+p.sharp);if(p.jaw>0.3)sc-=1.5;if(s.name==="center"&&p.blink>0.5)sc-=2;if(s.name.startsWith("turn"))sc+=Math.abs(p.yaw)/25;return sc}
 // wait for the pose, then collect ~1 s of frames and keep the best one
 async function guided(s,timeoutMs=25000){
@@ -143,15 +143,25 @@ async function guided(s,timeoutMs=25000){
     if(now-t0>timeoutMs){return {blob:await toBlob(await createImageBitmap(v)),meta:{guided:false,reason:"timeout"}}}
   }
   $("hint").textContent="Hold still…";
-  let best=null;const end=performance.now()+1100;
+  // keep the 3 best frames of the hold; frames of the same steady pose are averaged (less sensor noise, finer skin detail)
+  let top=[];const end=performance.now()+1100;
   while(performance.now()<end){
     await sleep(33);const p=tracker.detect();if(!p)continue;
     if(!(reached(s,p)||softReached(s,p)))continue;
-    const sc=score(s,p);if(!best||sc>best.sc)best={sc,p,bmp:await createImageBitmap(v)};
+    const sc=score(s,p);
+    if(top.length<3||sc>top[top.length-1].sc){top.push({sc,p,bmp:await createImageBitmap(v)});top.sort((a,b)=>b.sc-a.sc);if(top.length>3)top.pop().bmp.close()}
   }
-  if(!best)return {blob:await toBlob(await createImageBitmap(v)),meta:{guided:false,reason:"lost"}};
-  const p=best.p;
-  return {blob:await toBlob(best.bmp),meta:{guided:true,yaw:+p.yaw.toFixed(1),pitch:+p.pitch.toFixed(1),roll:+p.roll.toFixed(1),blink:+p.blink.toFixed(2),jaw:+p.jaw.toFixed(2),sharp:+p.sharp.toFixed(1),luma:+p.luma.toFixed(0)}};
+  if(!top.length)return {blob:await toBlob(await createImageBitmap(v)),meta:{guided:false,reason:"lost"}};
+  const best=top[0],p=best.p;
+  const same=top.filter(f=>Math.abs(f.p.yaw-p.yaw)<1.2&&Math.abs(f.p.pitch-p.pitch)<1.2&&Math.abs(f.p.bbox.x-p.bbox.x)<.004&&Math.abs(f.p.bbox.y-p.bbox.y)<.004);
+  let blob;
+  if(same.length>1){
+    const c=$("snap");c.width=best.bmp.width;c.height=best.bmp.height;const g=c.getContext("2d");
+    same.forEach((f,i)=>{g.globalAlpha=1/(i+1);g.drawImage(f.bmp,0,0)});g.globalAlpha=1;       // running mean of the frames
+    blob=await new Promise(r=>c.toBlob(r,"image/jpeg",0.95));
+  }else blob=await toBlob(best.bmp);
+  const nfr=same.length;top.forEach(f=>f.bmp.close());
+  return {blob,meta:{guided:true,frames:nfr,yaw:+p.yaw.toFixed(1),pitch:+p.pitch.toFixed(1),roll:+p.roll.toFixed(1),blink:+p.blink.toFixed(2),jaw:+p.jaw.toFixed(2),sharp:+p.sharp.toFixed(1),luma:+p.luma.toFixed(0)}};
 }
 async function timed(s){
   for(let n=4;n>0;n--){$("count").textContent=n;await sleep(1000)}
