@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
+<title>Face → 3D · admin</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;font:15px system-ui,sans-serif;background:#111;color:#eee;padding:16px;max-width:1200px;margin:auto}
+h1{font-size:18px;margin:0 0 12px}h2{font-size:15px;margin:22px 0 8px;color:#bbb;font-weight:600}
+button{background:#2d6cdf;color:#fff;border:0;border-radius:8px;padding:8px 14px;font:inherit;cursor:pointer;min-height:38px}
+button.alt{background:#333}button.bad{background:#7a2b2b}button:disabled{opacity:.4;cursor:default}
+input,select{background:#222;color:#eee;border:1px solid #444;border-radius:6px;padding:7px;font:inherit;min-height:38px;box-sizing:border-box}
+a{color:#8ab4ff}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
+.muted{color:#888;font-size:13px}.hide{display:none!important}
+#login{max-width:320px;margin:20vh auto;display:flex;flex-direction:column;gap:10px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px}
+.card{background:#1a1a1a;border:1px solid #2a2a2a;border-radius:10px;padding:10px;display:flex;gap:10px;position:relative}
+.card.sel{border-color:#2d6cdf;background:#1b2436}
+.card img{width:72px;height:72px;object-fit:cover;border-radius:6px;background:#000;flex:none}
+.card .t{min-width:0;flex:1;overflow-wrap:anywhere}.card input[type=checkbox]{position:absolute;right:10px;top:10px;width:20px;height:20px;min-height:0}
+.pill{display:inline-block;font-size:11px;border-radius:9px;padding:1px 7px;background:#333;color:#ccc;margin-right:4px}
+.pill.done{background:#1f5a38}.pill.running,.pill.queued{background:#6b5a1a}.pill.failed{background:#7a2b2b}
+.group{background:#161616;border:1px solid #2a2a2a;border-radius:10px;padding:12px;margin:10px 0}
+.group h3{margin:0 0 4px;font-size:15px}.mem{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+.mem span{background:#222;border-radius:14px;padding:3px 10px;font-size:13px}
+progress{width:160px;height:8px}
+</style></head><body>
+<div id="login" class="hide"><h1>Admin</h1><input id="pw" type="password" placeholder="Password" autocomplete="current-password"><button id="go">Log in</button><div id="lmsg" class="muted"></div></div>
+<div id="app" class="hide">
+  <div class="row"><h1 style="margin:0;flex:1">Face → 3D admin</h1><a href="/">capture page</a><button class="alt" id="out">Log out</button></div>
+  <div class="muted" id="msg"></div>
+
+  <h2>Groups</h2>
+  <div id="groups"></div>
+
+  <h2>Sessions</h2>
+  <div class="row">
+    <button id="mk" disabled>Group selected…</button>
+    <select id="addto"><option value="">Add selected to group…</option></select>
+    <button class="alt" id="ungroup" disabled>Remove selected from group</button>
+    <label class="muted"><input type="checkbox" id="ungr"> only ungrouped</label>
+    <span class="muted" id="selc"></span>
+  </div>
+  <div class="grid" id="sessions"></div>
+</div>
+<script>
+const $=id=>document.getElementById(id), say=t=>$("msg").textContent=t;
+const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const api=async(u,o={})=>{const r=await fetch(u,{credentials:"same-origin",...o,headers:{"content-type":"application/json",...(o.headers||{})}});
+  if(r.status===401&&!u.includes("login")){showLogin();throw new Error("login required")}
+  if(!r.ok){let t=await r.text();try{t=JSON.parse(t).detail||t}catch{}throw new Error(t)}return r.json()};
+const post=(u,b)=>api(u,{method:"POST",body:JSON.stringify(b||{})});
+let data={sessions:[],groups:[]}, sel=new Set(), timer=null;
+
+function showLogin(){$("app").classList.add("hide");$("login").classList.remove("hide");clearInterval(timer);$("pw").focus()}
+async function login(){try{await post("/api/admin/login",{password:$("pw").value});$("pw").value="";start()}catch(e){$("lmsg").textContent=e.message}}
+$("go").onclick=login;$("pw").onkeydown=e=>e.key==="Enter"&&login();
+$("out").onclick=async()=>{await post("/api/admin/logout");showLogin()};
+
+async function start(){try{await api("/api/admin/me")}catch{return}
+  $("login").classList.add("hide");$("app").classList.remove("hide");await load();clearInterval(timer);timer=setInterval(()=>load(true),5000)}
+
+async function load(quiet){try{data=await api("/api/admin/overview");render()}catch(e){if(!quiet)say(e.message)}}
+
+const best=s=>s.jobs.find(j=>["center","turn_left","turn_right"].every(n=>j.photos.includes(n)));
+const gname=id=>(data.groups.find(g=>g.id===id)||{}).name;
+
+function render(){
+  // sessions
+  const only=$("ungr").checked;
+  $("sessions").innerHTML=data.sessions.filter(s=>!only||!s.group_id).map(s=>{
+    const b=best(s), st=s.jobs[0];
+    return `<label class="card ${sel.has(s.id)?"sel":""}" data-id="${s.id}">
+      ${b?`<img loading="lazy" src="/api/admin/jobs/${b.id}/photos/center">`:`<img alt="">`}
+      <div class="t"><b>${esc(s.email||"(no email)")}</b><div class="muted">${new Date(s.created_at).toLocaleString()}</div>
+      <div>${s.group_id?`<span class="pill">${esc(gname(s.group_id))}</span>`:""}<span class="pill">${s.jobs.length} job${s.jobs.length==1?"":"s"}</span>${st?`<span class="pill ${st.status}">${st.status}</span>`:""}${b?"":`<span class="pill">no complete capture</span>`}</div>
+      ${st&&st.status==="done"?`<a href="/?job=${st.id}&t=${st.token}" target="_blank">result</a>`:""}</div>
+      <input type="checkbox" ${sel.has(s.id)?"checked":""}></label>`}).join("")||`<div class="muted">No sessions.</div>`;
+  for(const c of $("sessions").querySelectorAll(".card"))c.querySelector("input").onchange=e=>{e.target.checked?sel.add(c.dataset.id):sel.delete(c.dataset.id);render()};
+  // toolbar
+  $("selc").textContent=sel.size?`${sel.size} selected`:"";
+  $("mk").disabled=!sel.size;$("ungroup").disabled=!sel.size;
+  const cur=$("addto").value;$("addto").innerHTML=`<option value="">Add selected to group…</option>`+data.groups.map(g=>`<option value="${g.id}">${esc(g.name)}</option>`).join("");$("addto").value=cur;
+  // groups
+  $("groups").innerHTML=data.groups.map(g=>{
+    const mem=data.sessions.filter(s=>s.group_id===g.id), ready=mem.filter(best).length;
+    return `<div class="group" data-g="${g.id}"><h3>${esc(g.name)} <span class="muted">· ${mem.length} session${mem.length==1?"":"s"}, ${ready} with a complete capture</span></h3>
+      <div class="mem">${mem.map(s=>`<span>${esc(s.email||s.id.slice(0,6))}${best(s)?"":" ⚠"}</span>`).join("")||'<span class="muted">empty</span>'}</div>
+      <div class="row"><select class="res"><option value="320">320 (default)</option><option value="256">256 (faster)</option><option value="384">384 (larger, slower)</option></select>
+        <button class="agg" ${ready<2?"disabled title='needs 2+ sessions with complete captures'":""}>Build aggregate</button>
+        <button class="alt ren">Rename</button><button class="bad del">Delete group</button></div>
+      ${g.aggregates.map(a=>`<div class="row"><span class="pill ${a.status}">${a.status}</span>
+        <span class="muted">${new Date(a.created_at).toLocaleString()} · ${(a.params.sources||[]).length} sets${a.params.skipped&&a.params.skipped.length?` (+${a.params.skipped.length} skipped)`:""}</span>
+        ${a.status==="running"||a.status==="queued"?`<progress max="1" value="${a.progress}"></progress><span class="muted">${esc(a.message)}</span>`:""}
+        ${a.status==="failed"?`<span class="muted">${esc(a.error||a.message)}</span>`:""}
+        ${a.status==="done"?`<a href="/?job=${a.id}&t=${a.token}" target="_blank">view</a> ${a.files.map(f=>`<a href="/api/jobs/${a.id}/files/${f}?t=${a.token}">.${f}</a>`).join(" ")}`:""}</div>`).join("")}</div>`}).join("")||`<div class="muted">No groups yet — select sessions below and click “Group selected…”.</div>`;
+  for(const el of $("groups").querySelectorAll(".group")){const id=el.dataset.g, g=data.groups.find(x=>x.id===id);
+    el.querySelector(".agg").onclick=async()=>{try{const r=await post(`/api/admin/groups/${id}/aggregate`,{resolution:+el.querySelector(".res").value});say(`Aggregate queued from ${r.sources} capture sets${r.skipped.length?`; skipped: ${r.skipped.join(", ")}`:""}.`);load()}catch(e){say(e.message)}};
+    el.querySelector(".ren").onclick=async()=>{const n=prompt("Group name",g.name);if(n){await api(`/api/admin/groups/${id}`,{method:"PUT",body:JSON.stringify({name:n})});load()}};
+    el.querySelector(".del").onclick=async()=>{if(confirm(`Delete group “${g.name}”? Sessions are kept; its aggregate jobs stay in the database.`)){await api(`/api/admin/groups/${id}`,{method:"DELETE"});load()}}}
+}
+$("ungr").onchange=render;
+$("mk").onclick=async()=>{const n=prompt("Group name");if(!n)return;try{await post("/api/admin/groups",{name:n,sessions:[...sel]});sel.clear();load()}catch(e){say(e.message)}};
+$("addto").onchange=async()=>{const g=$("addto").value;if(!g||!sel.size)return;try{await post(`/api/admin/groups/${g}/members`,{sessions:[...sel]});sel.clear();$("addto").value="";load()}catch(e){say(e.message)}};
+$("ungroup").onclick=async()=>{try{await post("/api/admin/ungroup",{sessions:[...sel]});sel.clear();load()}catch(e){say(e.message)}};
+start().then(()=>{if($("app").classList.contains("hide"))showLogin()});
+</script></body></html>

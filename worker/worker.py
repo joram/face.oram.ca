@@ -144,8 +144,60 @@ class Engine:
         import trimesh
         return trimesh.Trimesh(tm.vertices, tm.faces, vertex_colors=(lin * 255).round().astype(np.uint8), process=False), info
 
+    def run_aggregate(self, job, tmp: Path):
+        """fuse the capture sets of several sessions: every set drives its own ensemble members (round robin);
+        the first set is the alignment reference and supplies the texture and the FLAME eye landmarks"""
+        from PIL import Image
+        from texture import DEFAULT_YAW
+        jid, params = job["id"], job["params"]
+        sets, prim_files, prim_rgba = [], {}, {}
+        srcs = job["sources"]
+        for k, src in enumerate(srcs):
+            d = tmp / f"s{k}"; d.mkdir()
+            views = {}
+            for name in [n for n in src["photos"] if n in VIEW_OF or (k == 0 and n in DEFAULT_YAW)]:
+                report(jid, 0.03 + 0.15 * k / len(srcs), f"Downloading set {k + 1}/{len(srcs)}: {name}")
+                f = d / f"{name}.png"
+                f.write_bytes(api("GET", f"/api/worker/jobs/{jid}/photos/{name}", params={"worker_id": WORKER_ID, "src": src["id"]}).content)
+                if k == 0:
+                    prim_files[name] = f
+                if name in VIEW_OF:
+                    rgba = self.rembg(Image.open(f).convert("RGB"))
+                    views[VIEW_OF[name]] = rgba
+                    if k == 0:
+                        prim_rgba[name] = rgba
+            if len(views) < 3:
+                raise RuntimeError(f"set {k + 1} is incomplete")
+            sets.append(views)
+        n_ens = min(10, max(5, 2 * len(sets)))
+        res, steps = int(params.get("resolution", 320)), int(params.get("steps", 5))
+        mesh, info = self.ensemble(sets, n_ens, steps, res, lambda f, m: report(jid, 0.2 + 0.63 * f, m))
+        print(f"[{jid[:8]}] aggregate ensemble {info}", flush=True)
+        meta0 = (srcs[0].get("meta") or {})
+        try:
+            report(jid, 0.84, "Shaping eyes")
+            mesh, finfo = self.flame_eyes(mesh, prim_files, prim_rgba, meta0, lambda m: None)
+            print(f"[{jid[:8]}] flame {finfo}", flush=True)
+        except Exception:
+            traceback.print_exc()
+        report(jid, 0.85, "Exporting meshes")
+        out = {"glb": tmp / "face.glb", "obj": tmp / "face.obj", "stl": tmp / "face.stl"}
+        colored = None
+        try:
+            colored = self.texture(mesh, prim_files, prim_rgba, meta0, lambda m: report(jid, 0.86, m))
+            print(f"[{jid[:8]}] texture {colored[1]}", flush=True)
+        except Exception:
+            traceback.print_exc()
+        (colored[0] if colored else mesh).export(str(out["glb"]), include_normals=True)
+        mesh.export(str(out["obj"]))
+        write_stl(mesh, out["stl"])
+        self.torch.cuda.empty_cache()
+        return out
+
     def run(self, job, tmp: Path):
         from PIL import Image
+        if job.get("sources"):
+            return self.run_aggregate(job, tmp)
         jid, params = job["id"], job["params"]
         views, rgba, files = {}, {}, {}
         want_tex = bool(params.get("texture", True))

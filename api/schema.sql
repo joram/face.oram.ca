@@ -39,3 +39,18 @@ create table if not exists job_files (
 );
 
 alter table job_files add column if not exists meta jsonb;   -- capture-time pose/quality data for photos
+
+-- admin: sessions can be grouped; a group can be turned into one aggregate job fusing all its members' captures
+create table if not exists groups (
+  id         uuid primary key default gen_random_uuid(),
+  name       text not null,
+  created_at timestamptz not null default now()
+);
+create table if not exists group_members (
+  session_id text primary key references sessions(id) on delete cascade,   -- a session is in at most one group
+  group_id   uuid not null references groups(id) on delete cascade,
+  added_at   timestamptz not null default now()
+);
+alter table jobs alter column session_id drop not null;                     -- aggregate jobs belong to a group, not a session
+alter table jobs add column if not exists group_id uuid;
+alter table jobs add column if not exists kind text not null default 'single';

@@ -1,5 +1,5 @@
 """Face -> 3D API. Collects photos into jobs (Postgres-backed); a separate GPU worker consumes them."""
-import hmac, io, json, os, re, secrets
+import hashlib, hmac, io, json, os, re, secrets, time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA = Path(os.environ.get("DATA_DIR", ROOT / "data"))
 DB_URL = os.environ.get("DATABASE_URL", "postgresql://face:face@127.0.0.1:5433/face")
 API_KEY = os.environ.get("WORKER_API_KEY", "")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")      # empty = admin disabled
 COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "0") == "1"
 WEB = Path(os.environ.get("WEB_DIR", ROOT / "web"))
 
@@ -284,9 +285,14 @@ def claim(worker_id: str = Query(...), response: Response = None):
                            returning *""", (worker_id,)).fetchone()
         if not job:
             return Response(status_code=204)
-        email = c.execute("select email from sessions where id=%s", (job["session_id"],)).fetchone()["email"]
-    return {"id": str(job["id"]), "params": job["params"], "email": email, "access_token": job["access_token"],
-            "photos": files_of(job["id"], "photo"), "meta": photo_meta(job["id"])}
+        row = c.execute("select email from sessions where id=%s", (job["session_id"],)).fetchone() if job["session_id"] else None
+        email = row["email"] if row else None
+    out = {"id": str(job["id"]), "params": job["params"], "email": email, "access_token": job["access_token"],
+           "photos": files_of(job["id"], "photo"), "meta": photo_meta(job["id"])}
+    if job["kind"] == "aggregate":     # capture sets of the group's sessions, primary first
+        out["sources"] = [{"id": sid, "photos": files_of(sid, "photo"), "meta": photo_meta(sid)}
+                          for sid in (x["job"] for x in job["params"].get("sources", []))]
+    return out
 
 
 def photo_meta(job_id):
@@ -304,8 +310,13 @@ def worker_job(job_id: str, worker_id: str):
 
 
 @app.get("/api/worker/jobs/{job_id}/photos/{name}", dependencies=[Depends(require_worker)])
-def worker_photo(job_id: str, name: str, worker_id: str = Query(...)):
+def worker_photo(job_id: str, name: str, worker_id: str = Query(...), src: str | None = Query(None)):
     job = worker_job(job_id, worker_id)
+    if src:                            # aggregate job: photos live in the source capture jobs listed in its params
+        if job["kind"] != "aggregate" or src not in [x["job"] for x in job["params"].get("sources", [])]:
+            raise HTTPException(404)
+        with pool.connection() as c:
+            job = c.execute("select * from jobs where id=%s", (src,)).fetchone()
     p = job_dir(job) / "photos" / f"{name}.png"
     if name not in PHOTOS or not p.exists():
         raise HTTPException(404)
@@ -360,6 +371,203 @@ def worker_finish(job_id: str, body: DoneIn):
                    "Done" if body.ok else "Failed", body.emailed, (body.email_error or "")[:300] or None, job_id))
     return {"ok": True}
 
+
+
+# ---------- admin (password in ADMIN_PASSWORD; signed cookie) ----------
+ADMIN_TTL = 12 * 3600
+_fails: list[float] = []
+
+
+def _admin_key():
+    return hashlib.sha256(f"admin|{API_KEY}|{ADMIN_PASSWORD}".encode()).digest()
+
+
+def _admin_token():
+    exp = str(int(time.time()) + ADMIN_TTL)
+    return f"{exp}.{hmac.new(_admin_key(), exp.encode(), 'sha256').hexdigest()}"
+
+
+def require_admin(adm: str | None = Cookie(None)):
+    if ADMIN_PASSWORD and adm and "." in adm:
+        exp, sig = adm.split(".", 1)
+        if exp.isdigit() and int(exp) > time.time() and hmac.compare_digest(sig, hmac.new(_admin_key(), exp.encode(), "sha256").hexdigest()):
+            return True
+    raise HTTPException(401, "admin login required")
+
+
+class LoginIn(BaseModel):
+    password: str
+
+
+@app.post("/api/admin/login")
+def admin_login(body: LoginIn, response: Response):
+    now = time.time()
+    _fails[:] = [t for t in _fails if now - t < 300]
+    if not ADMIN_PASSWORD:
+        raise HTTPException(503, "admin disabled")
+    if len(_fails) >= 8:                                   # crude global throttle: 8 bad tries per 5 minutes
+        raise HTTPException(429, "too many attempts, wait a few minutes")
+    if not hmac.compare_digest(hashlib.sha256(body.password.encode()).digest(), hashlib.sha256(ADMIN_PASSWORD.encode()).digest()):
+        _fails.append(now)
+        raise HTTPException(401, "wrong password")
+    response.set_cookie("adm", _admin_token(), max_age=ADMIN_TTL, httponly=True, samesite="strict", secure=COOKIE_SECURE, path="/")
+    return {"ok": True}
+
+
+@app.post("/api/admin/logout")
+def admin_logout(response: Response):
+    response.delete_cookie("adm", path="/")
+    return {"ok": True}
+
+
+@app.get("/api/admin/me", dependencies=[Depends(require_admin)])
+def admin_me():
+    return {"ok": True}
+
+
+PUB = "left(encode(sha256(convert_to(s.id,'UTF8')),'hex'),16)"     # opaque session handle (the real id is the user's cookie secret)
+
+
+def _sid(c, pub: str):
+    r = c.execute(f"select s.id from sessions s where {PUB}=%s", (pub,)).fetchone()
+    if not r:
+        raise HTTPException(404, "no such session")
+    return r["id"]
+
+
+def _admin_job(j, files=()):
+    out = public(j, files)
+    out["token"] = j["access_token"]
+    return out
+
+
+@app.get("/api/admin/overview", dependencies=[Depends(require_admin)])
+def admin_overview():
+    with pool.connection() as c:
+        sessions = c.execute(f"""select {PUB} as id, s.email, s.created_at, gm.group_id from sessions s
+                                 left join group_members gm on gm.session_id=s.id order by s.created_at desc""").fetchall()
+        jobs = c.execute(f"""select j.*, {PUB} as spub from jobs j join sessions s on s.id=j.session_id
+                             order by j.created_at desc""").fetchall()
+        groups = c.execute("select * from groups order by created_at").fetchall()
+        aggs = c.execute("select * from jobs where kind='aggregate' order by created_at desc").fetchall()
+        files = {}
+        for r in c.execute("select job_id, name, kind from job_files").fetchall():
+            files.setdefault(str(r["job_id"]), []).append((r["name"], r["kind"]))
+    by_s = {}
+    for j in jobs:
+        f = files.get(str(j["id"]), [])
+        by_s.setdefault(j["spub"], []).append({**_admin_job(j, [n for n, k in f if k == "result"]),
+                                               "photos": sorted(n for n, k in f if k == "photo")})
+    return {
+        "sessions": [{"id": s["id"], "email": s["email"], "created_at": s["created_at"], "group_id": str(s["group_id"]) if s["group_id"] else None,
+                      "jobs": by_s.get(s["id"], [])} for s in sessions],
+        "groups": [{"id": str(g["id"]), "name": g["name"], "created_at": g["created_at"],
+                    "aggregates": [_admin_job(a, [n for n, k in files.get(str(a["id"]), []) if k == "result"]) for a in aggs if str(a["group_id"]) == str(g["id"])]}
+                   for g in groups],
+    }
+
+
+class GroupIn(BaseModel):
+    name: str
+    sessions: list[str] = []
+
+
+@app.post("/api/admin/groups", dependencies=[Depends(require_admin)])
+def admin_group_create(body: GroupIn):
+    name = body.name.strip()[:80]
+    if not name:
+        raise HTTPException(422, "name required")
+    with pool.connection() as c:
+        gid = c.execute("insert into groups(name) values (%s) returning id", (name,)).fetchone()["id"]
+        for pub in body.sessions[:200]:
+            c.execute("insert into group_members(session_id, group_id) values (%s,%s) on conflict (session_id) do update set group_id=excluded.group_id",
+                      (_sid(c, pub), gid))
+    return {"id": str(gid)}
+
+
+class MembersIn(BaseModel):
+    sessions: list[str]
+
+
+@app.post("/api/admin/groups/{gid}/members", dependencies=[Depends(require_admin)])
+def admin_group_add(gid: str, body: MembersIn):
+    with pool.connection() as c:
+        if not c.execute("select 1 from groups where id=%s", (gid,)).fetchone():
+            raise HTTPException(404, "no such group")
+        for pub in body.sessions[:200]:
+            c.execute("insert into group_members(session_id, group_id) values (%s,%s) on conflict (session_id) do update set group_id=excluded.group_id",
+                      (_sid(c, pub), gid))
+    return {"ok": True}
+
+
+@app.post("/api/admin/ungroup", dependencies=[Depends(require_admin)])
+def admin_ungroup(body: MembersIn):
+    with pool.connection() as c:
+        for pub in body.sessions[:200]:
+            c.execute("delete from group_members where session_id=%s", (_sid(c, pub),))
+    return {"ok": True}
+
+
+@app.put("/api/admin/groups/{gid}", dependencies=[Depends(require_admin)])
+def admin_group_rename(gid: str, body: GroupIn):
+    with pool.connection() as c:
+        c.execute("update groups set name=%s where id=%s", (body.name.strip()[:80] or "group", gid))
+    return {"ok": True}
+
+
+@app.delete("/api/admin/groups/{gid}", dependencies=[Depends(require_admin)])
+def admin_group_delete(gid: str):
+    with pool.connection() as c:
+        c.execute("delete from groups where id=%s", (gid,))
+    return {"ok": True}
+
+
+class AggIn(BaseModel):
+    steps: int = 5
+    resolution: int = 320
+
+
+@app.post("/api/admin/groups/{gid}/aggregate", dependencies=[Depends(require_admin)])
+def admin_aggregate(gid: str, body: AggIn):
+    """one job that fuses the group's capture sets: each member session contributes its most recent complete capture
+    (centre + both turns); the worker runs the shape model on every set and fuses the runs like the single-capture ensemble"""
+    with pool.connection() as c:
+        g = c.execute("select * from groups where id=%s", (gid,)).fetchone()
+        if not g:
+            raise HTTPException(404, "no such group")
+        sources, skipped = [], []
+        for m in c.execute("""select gm.session_id, s.email from group_members gm join sessions s on s.id=gm.session_id
+                              where gm.group_id=%s order by gm.added_at""", (gid,)).fetchall():
+            best = None
+            for j in c.execute("select id from jobs where session_id=%s and kind='single' order by created_at desc", (m["session_id"],)).fetchall():
+                have = {r["name"] for r in c.execute("select name from job_files where job_id=%s and kind='photo'", (j["id"],)).fetchall()}
+                if all(n in have for n in REQUIRED):
+                    best = j["id"]; break
+            (sources if best else skipped).append({"job": str(best), "email": m["email"]} if best else m["email"] or "(no email)")
+        if len(sources) < 2:
+            raise HTTPException(422, f"need at least 2 members with a complete capture (have {len(sources)}; skipped {len(skipped)})")
+        params = {"steps": max(3, min(body.steps, 50)), "resolution": max(128, min(body.resolution, 384)),
+                  "aggregate": True, "group": g["name"], "sources": sources, "skipped": skipped, "texture": True}
+        jid = c.execute("select gen_random_uuid() as id").fetchone()["id"]
+        folder = f"agg_{jid}"
+        c.execute("""insert into jobs(id, session_id, group_id, kind, access_token, folder, status, params, submitted_at, message)
+                     values (%s,null,%s,'aggregate',%s,%s,'queued',%s,now(),'Waiting for a worker')""",
+                  (jid, gid, secrets.token_urlsafe(24), folder, Jsonb(params)))
+    (DATA / folder).mkdir(parents=True, exist_ok=True)
+    return {"id": str(jid), "sources": len(sources), "skipped": skipped}
+
+
+@app.get("/api/admin/jobs/{job_id}/photos/{name}", dependencies=[Depends(require_admin)])
+def admin_photo(job_id: str, name: str):
+    with pool.connection() as c:
+        try:
+            job = c.execute("select * from jobs where id=%s", (job_id,)).fetchone()
+        except psycopg.errors.InvalidTextRepresentation:
+            job = None
+    p = job_dir(job) / "photos" / f"{name}.png" if job else None
+    if name not in PHOTOS or not p or not p.exists():
+        raise HTTPException(404)
+    return FileResponse(p, headers={"Cache-Control": "private, max-age=300"})
 
 @app.get("/api/health")
 def health():

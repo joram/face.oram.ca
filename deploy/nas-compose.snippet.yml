@@ -1,5 +1,5 @@
 # Add to the `services:` block of ~/projects/nas/docker-compose.yml on saintNectaire,
-# add `face_pgdata:` under `volumes:`, and set FACE_WORKER_API_KEY in that directory's .env.
+# add `face_pgdata:` under `volumes:`, and set FACE_WORKER_API_KEY and FACE_ADMIN_PASSWORD in that directory's .env.
 # (face-web is the only thing exposed through traefik; the laptop worker talks to it at https://face.${BASE_URL}/api/worker/*)
 
   face-postgres:
@@ -29,6 +29,7 @@
     environment:
       - DATABASE_URL=postgresql://face:face@face-postgres:5432/face
       - WORKER_API_KEY=${FACE_WORKER_API_KEY}
+      - ADMIN_PASSWORD=${FACE_ADMIN_PASSWORD}   # enables /admin.html (empty = disabled)
       - COOKIE_SECURE=1
 
   face-web:
