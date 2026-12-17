@@ -66,7 +66,7 @@ const STEPS=[
 ];
 const ORDER=["center","yaw_p20","yaw_p40","turn_left","yaw_n20","yaw_n40","turn_right"].map(n=>STEPS.find(s=>s.name===n));
 const REQUIRED=["center","turn_left","turn_right"];
-const shots={}, shotMeta={}, thumbs={}; let jobId=null, busy=false, submitted=false;
+const shots={}, shotMeta={}, thumbs={}; let jobId=null, busy=false, submitted=false, pxN=0;
 const j=async(url,opt={})=>{const r=await fetch(url,{credentials:"same-origin",...opt});if(!r.ok)throw new Error((await r.text()).slice(0,200));return r.status===204?null:r.json()};
 
 for(const s of STEPS){const d=document.createElement("div");d.innerHTML=`<span>${s.label}</span>`;d.onclick=()=>jobId&&!busy&&!submitted&&capture([s]);$("strip").append(d);thumbs[s.name]=d}
@@ -253,17 +253,23 @@ async function sweepAll(){
 async function precisionSweep(){
   busy=true;$("precision").disabled=true;$("start").disabled=true;
   try{
-    const v=$("cam"),cells=new Map(),T=40000,t0=performance.now();let last=0;
-    $("gauge").classList.add("hide");
+    const v=$("cam"),cells=new Map(),T=50000,t0=performance.now();let last=0,base=null,seen=0,lostN=0,skipN=0;
+    const base0=[];$("gauge").classList.add("hide");
+    // 3 x 3 coverage regions (yaw: your left / straight / your right; pitch: up / level / down, relative to where you started)
+    const reg=(y,pi)=>[y>15?0:y<-15?2:1,pi>(base??0)+8?0:pi<(base??0)-8?2:1];
+    const NAMES=[["up-left","up","up-right"],["left","straight","right"],["down-left","down","down-right"]];
+    const missing=()=>{const have=new Set();for(const e of cells.values()){const [c,r]=reg(e.p.yaw,e.p.pitch);have.add(r*3+c)}return NAMES.flatMap((row,r)=>row.filter((_,c)=>!have.has(r*3+c)))};
     while(performance.now()-t0<T){
       await sleep(33);const now=performance.now(),p=tracker.detect();
       const left=Math.max(0,Math.ceil((T-(now-t0))/1000));
-      $("prompt").textContent="Slowly look left, right, up and down — keep your face in view";
-      if(!p){$("hint").textContent="I can't see your face · "+left+"s";continue}
-      $("hint").textContent=`${cells.size} poses · ${left}s`;
-      if(p.bbox.h<0.2||p.luma<45||p.luma>230||p.jaw>0.3||p.blink>0.5)continue;
+      if(!p){lostN++;$("hint").textContent=`I can't see your face — turn back a little · ${left}s`;continue}
+      if(base===null){base0.push(p.pitch);if(base0.length>=15)base=base0.reduce((a,b)=>a+b)/base0.length}
+      const miss=missing();
+      $("prompt").textContent=miss.length&&base!==null?"Slowly look: "+miss.slice(0,3).join(", "):"Good coverage — keep moving slowly";
+      $("hint").textContent=`${cells.size} poses · ${9-miss.length}/9 regions · ${left}s`;
+      if(p.bbox.h<0.2||p.luma<40||p.luma>235||p.jaw>0.4||p.blink>0.6){skipN++;continue}
       const key=Math.round(p.yaw/5)+","+Math.round(p.pitch/5),c=cells.get(key);
-      if(now-last>60&&(!c||p.sharp>c.p.sharp*1.15)){last=now;c?.bmp.close();cells.set(key,{p,bmp:await createImageBitmap(v)})}
+      if(now-last>40&&(!c||p.sharp>c.p.sharp*1.1)){last=now;c?.bmp.close();cells.set(key,{p,bmp:await createImageBitmap(v)})}
     }
     // greedy spread: sharpest first, never closer than 5° (yaw+pitch) to one already kept
     const all=[...cells.values()].sort((a,b)=>b.p.sharp-a.p.sharp),keep=[];
@@ -271,20 +277,20 @@ async function precisionSweep(){
     for(const e of all)if(!keep.includes(e))e.bmp.close();
     keep.sort((a,b)=>a.p.yaw-b.p.yaw);
     $("prompt").textContent="";$("hint").textContent="";
-    let n=0;
+    let n=0;keep.splice(Math.max(0,48-pxN));         // frames from earlier runs of this scan stay: later runs append px<N>..
     for(const e of keep){
-      const name="px"+String(n).padStart(2,"0"),p=e.p,w=e.bmp.width,h=e.bmp.height,blob=await toBlob(e.bmp);e.bmp.close();
+      const name="px"+String(pxN++).padStart(2,"0"),p=e.p,w=e.bmp.width,h=e.bmp.height,blob=await toBlob(e.bmp);e.bmp.close();
       await j(`/api/jobs/${jobId}/photos/${name}`,{method:"PUT",headers:{"X-Capture-Meta":JSON.stringify({precision:true,w,h,yaw:+p.yaw.toFixed(1),pitch:+p.pitch.toFixed(1),roll:+p.roll.toFixed(1),blink:+p.blink.toFixed(2),jaw:+p.jaw.toFixed(2),sharp:+p.sharp.toFixed(1),luma:+p.luma.toFixed(0)})},body:blob});
       say(`Uploading precision frames ${++n}/${keep.length}…`);
     }
     const ys=keep.map(k=>k.p.yaw),ps=keep.map(k=>k.p.pitch);
-    say(keep.length?`Stored ${keep.length} precision frames (yaw ${Math.round(Math.min(...ys))}…${Math.round(Math.max(...ys))}°, pitch ${Math.round(Math.min(...ps))}…${Math.round(Math.max(...ps))}°). Make the model when ready.`:"No usable frames — try again with your face well lit and centred.");
+    say(keep.length?`Stored ${keep.length} precision frames (yaw ${Math.round(Math.min(...ys))}…${Math.round(Math.max(...ys))}°, pitch ${Math.round(Math.min(...ps))}…${Math.round(Math.max(...ps))}°; ${lostN} face-lost and ${skipN} rejected samples). ${missing().length?"Not covered: "+missing().join(", ")+" — run it again to add more.":"Make the model when ready."}`:"No usable frames — try again with your face well lit and centred.");
   }catch(err){say("Error: "+err.message)}
   finally{busy=false;$("precision").disabled=false;$("start").disabled=false;$("prompt").textContent="";$("hint").textContent=""}
 }
 $("precision").onclick=precisionSweep;
 $("start").onclick=async()=>{
-  jobId=(await j("/api/jobs",{method:"POST"})).id;submitted=false;for(const k in shots)delete shots[k];
+  jobId=(await j("/api/jobs",{method:"POST"})).id;submitted=false;pxN=0;for(const k in shots)delete shots[k];
   for(const k in thumbs){thumbs[k].classList.remove("ok");thumbs[k].querySelector("img")?.remove()}
   tracker?sweepAll():capture(ORDER)};
 $("go").onclick=async()=>{
