@@ -21,7 +21,8 @@ COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "0") == "1"
 WEB = Path(os.environ.get("WEB_DIR", ROOT / "web"))
 
 REQUIRED = ("center", "turn_left", "turn_right")          # needed to submit
-PHOTOS = REQUIRED + ("up", "down")                          # up/down are stored for later use
+YAWS = ("yaw_p20", "yaw_p40", "yaw_n20", "yaw_n40")        # intermediate head turns (+ = person's left), used for texturing
+PHOTOS = REQUIRED + YAWS + ("up", "down")                   # extras are stored for later use
 RESULTS = ("stl", "glb", "obj")
 MAX_UPLOAD = 12 * 1024 * 1024
 STALE_SECONDS = 120

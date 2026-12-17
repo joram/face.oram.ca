@@ -16,7 +16,7 @@ a.btn{color:#8ab4ff}
 label{font-size:13px;color:#aaa}select{background:#222;color:#eee;border:1px solid #444;border-radius:6px;padding:4px}
 #msg{font-size:13px;color:#aaa;min-height:1.2em}
 .hide{display:none!important}
-.strip{display:flex;gap:8px}.strip div{flex:1;aspect-ratio:1;background:#000;border:2px solid #333;border-radius:8px;position:relative;overflow:hidden;cursor:pointer}
+.strip{display:flex;gap:8px}.strip div{flex:1;min-width:0;aspect-ratio:1;background:#000;border:2px solid #333;border-radius:8px;position:relative;overflow:hidden;cursor:pointer}
 .strip div.on{border-color:#2d6cdf}.strip div.ok{border-color:#2e9d5b}
 .strip img{width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}.strip span{position:absolute;left:4px;bottom:2px;font-size:11px;color:#ccc;text-shadow:0 0 3px #000}
 #overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;padding:18px;pointer-events:none;text-align:center}
@@ -59,13 +59,18 @@ progress{width:100%;height:10px}input[type=email]{background:#222;color:#eee;bor
 <script>
 const $=id=>document.getElementById(id), say=t=>$("msg").textContent=t, sleep=ms=>new Promise(r=>setTimeout(r,ms));
 // name = what the user does; the server maps it to the model's view
+// Horizontal sweep, left -> right as seen in the (mirrored) preview. yaw > 0 = person turned to THEIR left.
+// turn_left / turn_right are the extreme views the model uses; the others are kept for texturing.
 const STEPS=[
- {name:"center",    label:"Center",     prompt:"Look straight at the camera"},
- {name:"turn_left", label:"Turn left",  prompt:"Turn your head to YOUR left — show your profile"},
- {name:"turn_right",label:"Turn right", prompt:"Turn your head to YOUR right — show your profile"},
- {name:"up",        label:"Up",         prompt:"Tilt your head up"},
- {name:"down",      label:"Down",       prompt:"Tilt your head down"},
+ {name:"turn_left", label:"Left max",  prompt:"Turn your head to YOUR left — as far as you can"},
+ {name:"yaw_p40",   label:"Left 40°",  prompt:"Turn about 40° to YOUR left"},
+ {name:"yaw_p20",   label:"Left 20°",  prompt:"Turn slightly to YOUR left"},
+ {name:"center",    label:"Center",    prompt:"Look straight at the camera"},
+ {name:"yaw_n20",   label:"Right 20°", prompt:"Turn slightly to YOUR right"},
+ {name:"yaw_n40",   label:"Right 40°", prompt:"Turn about 40° to YOUR right"},
+ {name:"turn_right",label:"Right max", prompt:"Turn your head to YOUR right — as far as you can"},
 ];
+const ORDER=["center","yaw_p20","yaw_p40","turn_left","yaw_n20","yaw_n40","turn_right"].map(n=>STEPS.find(s=>s.name===n));
 const REQUIRED=["center","turn_left","turn_right"];
 const shots={}, shotMeta={}, thumbs={}; let jobId=null, busy=false, submitted=false;
 const j=async(url,opt={})=>{const r=await fetch(url,{credentials:"same-origin",...opt});if(!r.ok)throw new Error((await r.text()).slice(0,200));return r.status===204?null:r.json()};
@@ -90,15 +95,17 @@ function snapshot(){const v=$("cam"),c=$("snap");c.width=v.videoWidth;c.height=v
 let tracker=null;
 // guided-capture targets. yaw > 0 = person turned to THEIR left (the preview is mirrored, so that is screen-left).
 const TARGET={
- center:    {axis:"yaw",   lo:-10, hi:10,  soft:null},
- turn_left: {axis:"yaw",   lo:45,  hi:90,  soft:30},
- turn_right:{axis:"yaw",   lo:-90, hi:-45, soft:-30},
- up:        {axis:"pitch", lo:18,  hi:60,  soft:10},
- down:      {axis:"pitch", lo:-60, hi:-15, soft:-8},
+ center:    {axis:"yaw", lo:-10, hi:10, soft:null},
+ yaw_p20:   {axis:"yaw", lo:12,  hi:30, soft:8},
+ yaw_p40:   {axis:"yaw", lo:32,  hi:50, soft:26},
+ turn_left: {axis:"yaw", lo:50,  hi:90, soft:35},
+ yaw_n20:   {axis:"yaw", lo:-30, hi:-12, soft:-8},
+ yaw_n40:   {axis:"yaw", lo:-50, hi:-32, soft:-26},
+ turn_right:{axis:"yaw", lo:-90, hi:-50, soft:-35},
 };
 const inBand=(t,p)=>{const v=p[t.axis];return v>=t.lo&&v<=t.hi};
 const reached=(s,p)=>{const t=TARGET[s.name];if(s.name==="center")return Math.abs(p.yaw)<10&&Math.abs(p.pitch)<12;return inBand(t,p)};
-const softReached=(s,p)=>{const t=TARGET[s.name];if(t.soft==null)return false;const v=p[t.axis];return t.soft>0?v>=t.soft:v<=t.soft};
+const softReached=(s,p)=>{const t=TARGET[s.name];if(t.soft==null)return false;const v=p[t.axis];return t.soft>0?(v>=t.soft&&v<=t.hi):(v<=t.soft&&v>=t.lo)};
 let prevPose=[];
 function issues(s,p){
   const out=[],b=p.bbox;
@@ -172,10 +179,78 @@ async function capture(steps){
   }catch(e){say("Error: "+e.message);$("prompt").textContent=""}
   finally{busy=false;$("start").disabled=false}
 }
+const binOf=y=>{const a=Math.abs(y),pos=y>0;return a<10?"center":a<30?(pos?"yaw_p20":"yaw_n20"):a<50?(pos?"yaw_p40":"yaw_n40"):(pos?"turn_left":"turn_right")};
+function hudSweep(y,n){
+  $("gauge").classList.remove("hide");$("gz").style.width="0";
+  $("gm").style.left=Math.max(0,Math.min(100,100-(y+90)/180*100))+"%";
+  $("hint").textContent=`${n} angles captured`;
+}
+// Slowly turn one way: keep the sharpest frame seen in each 20° yaw bin. Ends when the turn peaks or stalls.
+async function sweepSide(sign,cand,maxYaw){
+  const v=$("cam"),t0=performance.now();let peak=0,tPeak=t0,lost=null;
+  for(;;){
+    await sleep(33);const now=performance.now(),p=tracker.detect();
+    if(!p){lost??=now;if(peak>=30&&now-lost>1200)break;if(now-t0>25000)break;continue}
+    lost=null;const y=sign*p.yaw;hudSweep(p.yaw,Object.keys(cand).length);
+    if(!(p.bbox.h<0.2||p.luma<45||p.luma>230||p.jaw>0.45)){
+      const name=binOf(p.yaw),sc=score({name},p);
+      if(!cand[name]||sc>cand[name].sc){cand[name]?.bmp.close();cand[name]={sc,p,bmp:await createImageBitmap(v)}}
+    }
+    if(y>peak){peak=y;tPeak=now;if(y>Math.abs(maxYaw[sign]||0))maxYaw[sign]=p.yaw}
+    if(peak>=58&&now-tPeak>600)break;              // reached the far turn and eased off
+    if(peak>=35&&now-tPeak>2500)break;             // stalled at a good turn
+    if(peak>=32&&y<peak-10)break;                  // turning back
+    if(now-t0>25000)break;
+  }
+  return peak;
+}
+async function sweepAll(){
+  busy=true;$("start").disabled=true;
+  try{
+    const save=async(s,blob,meta)=>{
+      await j(`/api/jobs/${jobId}/photos/${s.name}`,{method:"PUT",headers:{"X-Capture-Meta":JSON.stringify(meta)},body:blob});
+      shots[s.name]=blob;shotMeta[s.name]=meta;thumbs[s.name].querySelector("img")?.remove();
+      const im=new Image();im.src=URL.createObjectURL(blob);thumbs[s.name].prepend(im);thumbs[s.name].classList.add("ok");
+    };
+    const cs=STEPS.find(s=>s.name==="center");
+    for(const k in thumbs)thumbs[k].classList.remove("on");thumbs.center.classList.add("on");
+    $("prompt").textContent=cs.prompt;
+    const c=await guided(cs);
+    $("flash").style.opacity=.9;setTimeout(()=>$("flash").style.opacity=0,120);
+    await save(cs,c.blob,{...c.meta,slot:"center"});
+    const cand={},maxYaw={};
+    for(const k in thumbs)thumbs[k].classList.remove("on");thumbs.turn_left.classList.add("on");
+    $("prompt").textContent="Slowly turn your head to YOUR left — as far as you can, then ease off";
+    const pl=await sweepSide(+1,cand,maxYaw);
+    for(const k in thumbs)thumbs[k].classList.remove("on");thumbs.turn_right.classList.add("on");
+    $("prompt").textContent="Now slowly turn to YOUR right — as far as you can";
+    const pr=await sweepSide(-1,cand,maxYaw);
+    $("prompt").textContent="";$("gauge").classList.add("hide");$("hint").textContent="";
+    for(const k in thumbs)thumbs[k].classList.remove("on");
+    const missing=[];
+    for(const s of STEPS){
+      if(s.name==="center")continue;
+      let ent=cand[s.name],fallback=false;
+      if(!ent&&(s.name==="turn_left"||s.name==="turn_right")){      // the extreme view is required: use the furthest turn we got
+        const side=s.name==="turn_left"?1:-1;
+        if(maxYaw[side]&&Math.abs(maxYaw[side])>=25){ent=cand[binOf(maxYaw[side])];fallback=true}
+      }
+      if(!ent){missing.push(s.label);continue}
+      const p=ent.p;
+      await save(s,await toBlob(ent.bmp),{guided:true,sweep:true,fallback,slot:s.name,yaw:+p.yaw.toFixed(1),pitch:+p.pitch.toFixed(1),roll:+p.roll.toFixed(1),blink:+p.blink.toFixed(2),jaw:+p.jaw.toFixed(2),sharp:+p.sharp.toFixed(1),luma:+p.luma.toFixed(0)});
+    }
+    const ready=REQUIRED.every(n=>shots[n]);
+    $("go").classList.toggle("hide",!ready);
+    const got=STEPS.length-missing.length;
+    say(ready?`Captured ${got}/7 angles (furthest turns: ${Math.round(maxYaw[1]||0)}° left, ${Math.round(Math.abs(maxYaw[-1]||0))}° right). Click a thumbnail to retake one, or make the model.`
+            :`Couldn't get a clear left/right turn (${missing.join(", ")}). Click those thumbnails to retake them.`);
+  }catch(e){say("Error: "+e.message);$("prompt").textContent="";$("gauge").classList.add("hide")}
+  finally{busy=false;$("start").disabled=false}
+}
 $("start").onclick=async()=>{
   jobId=(await j("/api/jobs",{method:"POST"})).id;submitted=false;for(const k in shots)delete shots[k];
   for(const k in thumbs){thumbs[k].classList.remove("ok");thumbs[k].querySelector("img")?.remove()}
-  capture(STEPS)};
+  tracker?sweepAll():capture(ORDER)};
 $("go").onclick=async()=>{
   const [steps,resolution,ensemble]=$("quality").value.split(",").map(Number);
   try{await j(`/api/jobs/${jobId}/submit`,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({steps,resolution,ensemble})});

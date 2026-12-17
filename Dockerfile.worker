@@ -24,6 +24,9 @@ RUN git clone https://github.com/Tencent-Hunyuan/Hunyuan3D-2.git $HY3D_PATH && g
 RUN python -c "from huggingface_hub import snapshot_download as d; d('tencent/Hunyuan3D-2mv', allow_patterns=['hunyuan3d-dit-v2-mv-turbo/*.yaml','hunyuan3d-dit-v2-mv-turbo/*.fp16.safetensors']); d('tencent/Hunyuan3D-2', allow_patterns=['hunyuan3d-vae-v2-0-turbo/*.yaml','hunyuan3d-vae-v2-0-turbo/*.fp16.safetensors'])" \
     && python -c "from rembg import new_session; new_session()"
 
+# scipy (ensemble alignment) is installed after the weight bake so adding deps never re-downloads the weights
+RUN uv pip install scipy
+
 WORKDIR /app
 COPY worker/*.py .
 ENV HF_HUB_OFFLINE=1
