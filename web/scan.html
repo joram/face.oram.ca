@@ -251,7 +251,7 @@ async function sweepAll(){
 // Precision capture (optional, after the guided sweep): move the head slowly through left/right and up/down for ~40 s; keep the sharpest
 // frame in every 5° x 5° pose cell, then upload up to 48 well-spread frames (px00..) at native resolution with their pose and quality.
 async function precisionSweep(){
-  busy=true;$("precision").disabled=true;$("start").disabled=true;
+  busy=true;$("precision").disabled=true;$("start").disabled=true;$("go").disabled=true;     // no submitting while frames are still being captured / uploaded
   try{
     const v=$("cam"),cells=new Map(),T=50000,t0=performance.now();let last=0,base=null,seen=0,lostN=0,skipN=0;
     const base0=[];$("gauge").classList.add("hide");
@@ -286,7 +286,7 @@ async function precisionSweep(){
     const ys=keep.map(k=>k.p.yaw),ps=keep.map(k=>k.p.pitch);
     say(keep.length?`Stored ${keep.length} precision frames (yaw ${Math.round(Math.min(...ys))}…${Math.round(Math.max(...ys))}°, pitch ${Math.round(Math.min(...ps))}…${Math.round(Math.max(...ps))}°; ${lostN} face-lost and ${skipN} rejected samples). ${missing().length?"Not covered: "+missing().join(", ")+" — run it again to add more.":"Make the model when ready."}`:"No usable frames — try again with your face well lit and centred.");
   }catch(err){say("Error: "+err.message)}
-  finally{busy=false;$("precision").disabled=false;$("start").disabled=false;$("prompt").textContent="";$("hint").textContent=""}
+  finally{busy=false;$("precision").disabled=false;$("start").disabled=false;$("go").disabled=false;$("prompt").textContent="";$("hint").textContent=""}
 }
 $("precision").onclick=precisionSweep;
 $("start").onclick=async()=>{
@@ -294,6 +294,7 @@ $("start").onclick=async()=>{
   for(const k in thumbs){thumbs[k].classList.remove("ok");thumbs[k].querySelector("img")?.remove()}
   tracker?sweepAll():capture(ORDER)};
 $("go").onclick=async()=>{
+  if(busy){say("Still capturing / uploading — wait for it to finish.");return}
   const [steps,resolution,ensemble]=$("quality").value.split(",").map(Number);
   try{await j(`/api/jobs/${jobId}/submit`,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({steps,resolution,ensemble})});
     $("go").classList.add("hide");submitted=true;location.href=`/view?job=${jobId}`}catch(e){say("Error: "+e.message)}
