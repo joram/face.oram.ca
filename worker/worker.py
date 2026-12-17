@@ -119,9 +119,10 @@ class Engine:
         return views
 
     def flame_eyes(self, mesh, files, rgba, meta, log):
-        """optional geometry prior: needs the FLAME files mounted at PRIOR_DIR (non-commercial licence, never baked in)"""
-        fl, task = PRIOR_DIR / "flame" / "flame2023.npz", PRIOR_DIR / "face_landmarker.task"
-        if not (fl.exists() and task.exists()):
+        """optional geometry prior: needs the FLAME files mounted at PRIOR_DIR (FLAME 2023 Open is CC-BY-4.0; the full model is non-commercial; neither is baked in)"""
+        task = PRIOR_DIR / "face_landmarker.task"
+        fl = next((f for f in (PRIOR_DIR / "flame" / "flame2023_open.npz", PRIOR_DIR / "flame" / "flame2023.npz") if f.exists()), None)
+        if fl is None or not task.exists():
             return mesh, {"flame": "not mounted"}
         import flame_prior
         views = self.photo_views(files, rgba, meta)

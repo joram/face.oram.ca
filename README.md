@@ -27,3 +27,6 @@ browser ──► face-web (nginx, static UI, proxies /api) ──► face-api (
 `make publish` builds and pushes `joram87/face-web`, `face-api`, `face-worker`. `deploy/nas-compose.snippet.yml`
 goes into the NAS compose file; `make deploy` pulls and restarts web+api there. Run the worker on the laptop with
 `deploy/worker.compose.yml`.
+
+## Attribution
+The optional eye prior uses the FLAME 2023 Open head model (CC-BY-4.0), Li et al., "Learning a model of facial shape and expression from 4D scans", SIGGRAPH Asia 2017 — https://flame.is.tue.mpg.de. The model file is not distributed with this repo.
