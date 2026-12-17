@@ -37,6 +37,7 @@ progress{width:160px;height:8px}
     <select id="addto"><option value="">Add selected to group…</option></select>
     <button class="alt" id="ungroup" disabled>Remove selected from group</button>
     <label class="muted"><input type="checkbox" id="ungr"> only ungrouped</label>
+    <button class="bad" id="delsel" disabled>Delete selected sessions</button>
     <span class="muted" id="selc"></span>
   </div>
   <div class="grid" id="sessions"></div>
@@ -77,7 +78,7 @@ function render(){
   for(const c of $("sessions").querySelectorAll(".card"))c.querySelector("input").onchange=e=>{e.target.checked?sel.add(c.dataset.id):sel.delete(c.dataset.id);render()};
   // toolbar
   $("selc").textContent=sel.size?`${sel.size} selected`:"";
-  $("mk").disabled=!sel.size;$("ungroup").disabled=!sel.size;
+  $("mk").disabled=!sel.size;$("ungroup").disabled=!sel.size;$("delsel").disabled=!sel.size;
   const cur=$("addto").value;$("addto").innerHTML=`<option value="">Add selected to group…</option>`+data.groups.map(g=>`<option value="${g.id}">${esc(g.name)}</option>`).join("");$("addto").value=cur;
   // groups
   $("groups").innerHTML=data.groups.map(g=>{
@@ -89,9 +90,10 @@ function render(){
         <button class="alt ren">Rename</button><button class="bad del">Delete group</button></div>
       ${g.aggregates.map(a=>`<div class="row"><span class="pill ${a.status}">${a.status}</span>
         <span class="muted">${new Date(a.created_at).toLocaleString()} · ${(a.params.sources||[]).length} captures${a.params.skipped&&a.params.skipped.length?` (${a.params.skipped.length} session(s) had none)`:""}</span>
-        ${a.status==="running"||a.status==="queued"?`<progress max="1" value="${a.progress}"></progress><span class="muted">${esc(a.message)}</span>`:""}
+        ${a.status==="running"||a.status==="queued"?`<progress max="1" value="${a.progress}"></progress><span class="muted">${esc(a.message)}</span><button class="bad cancel" data-j="${a.id}">Cancel</button>`:""}
         ${a.status==="failed"?`<span class="muted">${esc(a.error||a.message)}</span>`:""}
         ${a.status==="done"?`<a href="/?job=${a.id}&t=${a.token}" target="_blank">view</a> ${a.files.map(f=>`<a href="/api/jobs/${a.id}/files/${f}?t=${a.token}">.${f}</a>`).join(" ")}`:""}</div>`).join("")}</div>`}).join("")||`<div class="muted">No groups yet — select sessions below and click “Group selected…”.</div>`;
+  for(const b of $("groups").querySelectorAll(".cancel"))b.onclick=async()=>{if(!confirm("Cancel this aggregate?"))return;try{await post(`/api/admin/jobs/${b.dataset.j}/cancel`);say("Cancelled.");load()}catch(e){say(e.message)}};
   for(const el of $("groups").querySelectorAll(".group")){const id=el.dataset.g, g=data.groups.find(x=>x.id===id);
     el.querySelector(".agg").onclick=async()=>{try{const r=await post(`/api/admin/groups/${id}/aggregate`,{resolution:+el.querySelector(".res").value});say(`Aggregate queued from ${r.sources} captures${r.skipped.length?`; skipped: ${r.skipped.join(", ")}`:""}.`);load()}catch(e){say(e.message)}};
     el.querySelector(".ren").onclick=async()=>{const n=prompt("Group name",g.name);if(n){await api(`/api/admin/groups/${id}`,{method:"PUT",body:JSON.stringify({name:n})});load()}};
@@ -100,6 +102,9 @@ function render(){
 $("ungr").onchange=render;
 $("mk").onclick=async()=>{const n=prompt("Group name");if(!n)return;try{await post("/api/admin/groups",{name:n,sessions:[...sel]});sel.clear();load()}catch(e){say(e.message)}};
 $("addto").onchange=async()=>{const g=$("addto").value;if(!g||!sel.size)return;try{await post(`/api/admin/groups/${g}/members`,{sessions:[...sel]});sel.clear();$("addto").value="";load()}catch(e){say(e.message)}};
+$("delsel").onclick=async()=>{const n=sel.size, jobs=data.sessions.filter(s=>sel.has(s.id)).reduce((a,s)=>a+s.jobs.length,0);
+  if(!confirm(`Permanently delete ${n} session${n==1?"":"s"} with ${jobs} job${jobs==1?"":"s"}, including photos and results? This cannot be undone.`))return;
+  try{const r=await post("/api/admin/sessions/delete",{sessions:[...sel]});sel.clear();say(`Deleted ${r.deleted}.${r.refused.length?` ${r.refused.length} not deleted (work in progress).`:""}`);load()}catch(e){say(e.message)}};
 $("ungroup").onclick=async()=>{try{await post("/api/admin/ungroup",{sessions:[...sel]});sel.clear();load()}catch(e){say(e.message)}};
 start().then(()=>{if($("app").classList.contains("hide"))showLogin()});
 </script></body></html>

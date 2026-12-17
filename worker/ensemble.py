@@ -96,7 +96,7 @@ def ensemble_mesh(pipe, views, n, steps, res, report=lambda frac, msg: None, smo
     grids = []
     for i in range(n):
         report(0.8 * i / n, f"Ensemble member {i + 1}/{n}")
-        grids.append(fill_band(decode(seed0 + i, i)))
+        grids.append(fill_band(decode(seed0 + i, i)).cpu())      # RAM, not VRAM: aggregates can have 40 members
     models = (pipe.model, pipe.conditioner, vae.geo_decoder)
     try:
         for m in models:                                    # free VRAM for alignment + fusion
@@ -104,22 +104,26 @@ def ensemble_mesh(pipe, views, n, steps, res, report=lambda frac, msg: None, smo
         torch.cuda.empty_cache()
 
         report(0.82, "Aligning members on the face")
-        meshes = [mesh_of(g) for g in grids]
+        meshes = [mesh_of(g.cuda()) for g in grids]
         ref = face_points(meshes[0]); tree = cKDTree(ref)
         info = {"members": n, "sets": len(sets), "align": []}
-        out = [grids[0]]
+        out = [grids[0]]                                    # all on CPU
         for i in range(1, n):
             f = face_points(meshes[i])
             before = float(np.median(tree.query(f)[0]))
             s, R, t, after = trimmed_icp(f, tree, ref)
             info["align"].append({"before": round(before, 4), "after": round(after, 4), "scale": round(float(s), 3)})
-            out.append(resample(grids[i], s, R, t, res))
+            out.append(resample(grids[i].cuda(), s, R, t, res).cpu())
         del grids
 
         report(0.9, "Fusing")
-        stack = torch.stack(out).clamp(-clamp, clamp); del out
-        fused = stack.sort(dim=0).values[1:-1].mean(0) if n >= 4 else stack.median(dim=0).values
-        del stack
+        fused = torch.empty_like(out[0])
+        for a in range(0, fused.shape[0], 24):              # slabs keep the sort's VRAM flat however many members
+            st = torch.stack([o[a:a + 24] for o in out]).cuda().clamp(-clamp, clamp)
+            fused[a:a + 24] = (st.sort(dim=0).values[max(1, n // 8):-max(1, n // 8)].mean(0) if n >= 4 else st.median(dim=0).values).cpu()
+            del st
+        del out
+        fused = fused.cuda()
         if smooth > 0:
             fused = torch.from_numpy(gaussian_filter(fused.cpu().numpy(), smooth)).cuda()
         mesh = mesh_of(fused)

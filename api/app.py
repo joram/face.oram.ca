@@ -1,5 +1,5 @@
 """Face -> 3D API. Collects photos into jobs (Postgres-backed); a separate GPU worker consumes them."""
-import hashlib, hmac, io, json, os, re, secrets, time
+import hashlib, hmac, io, json, os, re, secrets, shutil, time
 from itertools import zip_longest
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -26,7 +26,7 @@ REQUIRED = ("center", "turn_left", "turn_right")          # needed to submit
 YAWS = ("yaw_p20", "yaw_p40", "yaw_n20", "yaw_n40")        # intermediate head turns (+ = person's left), used for texturing
 PHOTOS = REQUIRED + YAWS + ("up", "down")                   # extras are stored for later use
 RESULTS = ("stl", "glb", "obj")
-MAX_AGG_SETS = 14                                          # capture sets fused in one aggregate
+MAX_AGG_SETS = 40                                          # capture sets fused in one aggregate
 MAX_UPLOAD = 12 * 1024 * 1024
 STALE_SECONDS = 120
 MAX_ATTEMPTS = 3
@@ -510,6 +510,31 @@ def admin_ungroup(body: MembersIn):
     return {"ok": True}
 
 
+class DeleteIn(BaseModel):
+    sessions: list[str]
+
+
+@app.post("/api/admin/sessions/delete", dependencies=[Depends(require_admin)])
+def admin_delete_sessions(body: DeleteIn):
+    """remove sessions with all their jobs, photos and results (DB rows cascade; job folders are deleted from disk).
+    Refused for a session with work in progress, or whose captures a queued/running aggregate is about to read."""
+    deleted, refused = 0, []
+    with pool.connection() as c:
+        busy_sources = set()
+        for a in c.execute("select params from jobs where kind='aggregate' and status in ('queued','running')").fetchall():
+            busy_sources |= {x["job"] for x in a["params"].get("sources", [])}
+        for pub in body.sessions[:200]:
+            sid = _sid(c, pub)
+            jobs = c.execute("select * from jobs where session_id=%s", (sid,)).fetchall()
+            if any(j["status"] in ("queued", "running") or str(j["id"]) in busy_sources for j in jobs):
+                refused.append(pub); continue
+            for j in jobs:
+                shutil.rmtree(job_dir(j), ignore_errors=True)
+            c.execute("delete from sessions where id=%s", (sid,))
+            deleted += 1
+    return {"deleted": deleted, "refused": refused}
+
+
 @app.put("/api/admin/groups/{gid}", dependencies=[Depends(require_admin)])
 def admin_group_rename(gid: str, body: GroupIn):
     with pool.connection() as c:
@@ -531,7 +556,7 @@ class AggIn(BaseModel):
 
 @app.post("/api/admin/groups/{gid}/aggregate", dependencies=[Depends(require_admin)])
 def admin_aggregate(gid: str, body: AggIn):
-    """one job that fuses the group's capture sets: every complete capture (centre + both turns) of every member session
+    """one job that fuses the group's capture sets: every finished job (one model each; centre + both turns on file) of every member session
     contributes; the worker runs the shape model on every set and fuses the runs like the single-capture ensemble"""
     with pool.connection() as c:
         g = c.execute("select * from groups where id=%s", (gid,)).fetchone()
@@ -541,7 +566,7 @@ def admin_aggregate(gid: str, body: AggIn):
         for m in c.execute("""select gm.session_id, s.email from group_members gm join sessions s on s.id=gm.session_id
                               where gm.group_id=%s order by gm.added_at""", (gid,)).fetchall():
             mine = []     # every complete capture of this session, newest first
-            for j in c.execute("select id from jobs where session_id=%s and kind='single' order by created_at desc", (m["session_id"],)).fetchall():
+            for j in c.execute("select id from jobs where session_id=%s and kind='single' and status='done' order by created_at desc", (m["session_id"],)).fetchall():
                 have = {r["name"] for r in c.execute("select name from job_files where job_id=%s and kind='photo'", (j["id"],)).fetchall()}
                 if all(n in have for n in REQUIRED):
                     mine.append({"job": str(j["id"]), "email": m["email"]})
@@ -559,6 +584,20 @@ def admin_aggregate(gid: str, body: AggIn):
                   (jid, gid, secrets.token_urlsafe(24), folder, Jsonb(params)))
     (DATA / folder).mkdir(parents=True, exist_ok=True)
     return {"id": str(jid), "sources": len(sources), "skipped": skipped}
+
+
+@app.post("/api/admin/jobs/{job_id}/cancel", dependencies=[Depends(require_admin)])
+def admin_cancel(job_id: str):
+    """cancel a queued or running aggregate. A running worker finds out on its next progress report (409) and abandons it."""
+    with pool.connection() as c:
+        try:
+            r = c.execute("""update jobs set status='failed', error='Cancelled by admin', message='Cancelled', worker_id=null, finished_at=now()
+                             where id=%s and kind='aggregate' and status in ('queued','running') returning id""", (job_id,)).fetchone()
+        except psycopg.errors.InvalidTextRepresentation:
+            r = None
+    if not r:
+        raise HTTPException(409, "not a queued or running aggregate")
+    return {"ok": True}
 
 
 @app.get("/api/admin/jobs/{job_id}/photos/{name}", dependencies=[Depends(require_admin)])
