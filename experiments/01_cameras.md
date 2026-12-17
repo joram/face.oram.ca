@@ -23,3 +23,29 @@ Next (plan F03/F04): put the landmarks into the pose fit — solvePnPRansac of t
 landmark set (FLAME embedding), then joint bundle adjustment of poses + shared focal length per camera, with the silhouette as a
 secondary term. Re-run this script unchanged for the comparison. Cost note: rembg masks on CPU are ~15 s/photo (cached as
 `<photo>.mask.npy`); fits take ~10 min for 28 photos on 8 processes.
+
+---
+
+# Experiment 2 — landmark-driven poses (same data, same test)
+
+Code: `worker/cameras.py` (`solve_pnp`, `PnPCamera`, `canonical_in_model_frame`), `scripts/experiment_cameras2.py`,
+`experiments/canonical_face_model.obj` (MediaPipe canonical face, Apache-2.0).
+Method: place MediaPipe's canonical 3D face on the model by ICP; per photo `solvePnPRansac` + LM refinement on the 447 landmarks that are
+**not** in the test set (second pass drops self-occluded points); focal length per source from a grid (best 0.76–1.0 x the long image
+side, mean PnP residual 0.8–0.9 % of face height). The 21 stable landmarks are held out and tested exactly as in experiment 1.
+
+| held-out landmark error, % of face height (median) | ortho, silhouette-fit (current) | PnP, triangulated from the other photos | PnP, canonical point (no triangulation) |
+|---|---|---|---|
+| all 24 photos, 4 scans | 7.2 | **0.65–0.75** (RANSAC run-to-run +-0.1) | 1.05–1.15 |
+| laptop scans / phone scans | 6.6, 7.1 / 7.2, 12.5 | 0.6 / 0.65–0.7 | |
+
+All 24 photos solved. The canonical -> model placement leaves 0.64 head-silhouette IoU, but ONE shared rigid placement of the model
+among the fixed cameras (7 parameters for all photos together, no per-photo fitting) reaches **0.84 mean IoU** (0.80–0.90 per scan),
+against 0.90–0.95 for the old per-photo silhouette fit that has 4 free parameters per photo.
+
+Reading: the cameras are now consistent across sessions and cameras (the cross-session triangulation works), which is the
+precondition for the plan's multi-view stages. Caveats: (1) MediaPipe landmarks come from one regressor, so errors are correlated
+across views and this test overstates absolute accuracy; it shows consistency, not millimetres. (2) The remaining 0.84 vs 0.92 IoU gap
+is mesh-vs-photo disagreement; that is the signal a surface refinement (plan F05/F06) would use. (3) The nominal capture yaw hints
+are poor (e.g. "50 deg" photos measure 28-47 deg), so yaw should come from PnP, not from the capture metadata.
+Next: sparse triangulation of skin features (SIFT) with these cameras, then normal-displacement of the face region (F05/F06).

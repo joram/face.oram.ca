@@ -86,3 +86,61 @@ def triangulate(cams, pts):
     _, _, Vt = np.linalg.svd(np.array(A))
     X = Vt[-1]
     return X[:3] / X[3]
+
+
+# ---------------------------------------------------------------- landmark-driven poses (experiment 2)
+class PnPCamera(Camera):
+    """camera from an OpenCV rotation matrix / translation (model frame -> camera frame, y down, z forward)"""
+    def __init__(self, f, cx, cy, W, H, R, t):
+        self.f, self.cx, self.cy, self.W, self.H = f, cx, cy, W, H
+        self.R, self.t = np.asarray(R, float), np.asarray(t, float).reshape(3)
+        self.pose = None
+
+    def P(self):
+        K = np.array([[self.f, 0, self.cx], [0, self.f, self.cy], [0, 0, 1.0]])
+        return K @ np.hstack([self.R, self.t[:, None]])
+
+    def yaw_deg(self):
+        """head yaw (deg) of this view, from the model's +Z axis seen in camera space; 0 = facing the camera"""
+        z = self.R[:, 2]          # model +Z in camera coordinates (camera looks along +z; facing camera means z ~ -1)
+        return float(np.degrees(np.arctan2(z[0], -z[2])))
+
+
+def canonical_in_model_frame(mesh_pts_tree, mesh_pts, canon, normal_ref=None):
+    """similarity that maps the MediaPipe canonical landmarks (cm) into the model frame by ICP on the face surface"""
+    import geom
+    s0 = np.ptp(mesh_pts[:, 1]) / max(np.ptp(canon[:, 1]), 1e-9) * 0.85
+    c = canon.mean(0)
+    best = None
+    for dy in (0.0, 0.1, -0.1):
+        init = (s0, np.eye(3), mesh_pts.mean(0) - s0 * c + [0, dy * np.ptp(mesh_pts[:, 1]), 0])
+        s, R, t, res = geom.trimmed_icp(canon, mesh_pts_tree, mesh_pts, init=init)
+        if best is None or res < best[3]:
+            best = (s, R, t, res)
+    return best
+
+
+def solve_pnp(X, uv, f, cx, cy, W, H, thr_px, normals=None):
+    """pose of one photo from 3D model-frame points X and their pixels uv; focal f (px).  Two passes: the second drops points that
+    face away from the camera (self-occluded at large yaw).  returns (PnPCamera, inlier mask, median inlier error px) or None"""
+    K = np.array([[f, 0, cx], [0, f, cy], [0, 0, 1.0]])
+    use = np.ones(len(X), bool)
+    cam = None
+    for it in range(2):
+        idx = np.where(use)[0]
+        if len(idx) < 12:
+            return None
+        ok, rvec, tvec, inl = cv2.solvePnPRansac(X[idx], uv[idx], K, None, iterationsCount=300, reprojectionError=thr_px,
+                                                 flags=cv2.SOLVEPNP_EPNP)
+        if not ok or inl is None or len(inl) < 10:
+            return None
+        sel = idx[inl[:, 0]]
+        rvec, tvec = cv2.solvePnPRefineLM(X[sel], uv[sel], K, None, rvec, tvec)
+        R, _ = cv2.Rodrigues(rvec)
+        cam = PnPCamera(f, cx, cy, W, H, R, tvec)
+        if normals is not None:
+            use = (normals @ R.T)[:, 2] < 0.15          # normal pointing toward the camera (camera z forward => facing means z < 0)
+    proj, z = cam.project(X)
+    err = np.linalg.norm(proj - uv, axis=1)
+    inl = use & (err < 3 * thr_px)
+    return cam, inl, float(np.median(err[inl])) if inl.any() else 1e9
