@@ -116,3 +116,35 @@ Tested end to end with a fake camera (5 frames, limited motion in the clip).
 
 Conclusion so far: warp+flow and LoFTR both give usable multi-view signal where SIFT did not; the next step is a confidence-weighted
 displacement of the face region from LoFTR points (+ flow), judged on held-out photos, then precision frames to raise overlap.
+
+---
+
+# Experiment 6 — Depth Anything 3 Base (claude_multiview_model_suggestion.md)
+
+Code: `scripts/multiview_proto.py` (stage 1, separate env with `depth_anything_3`, `DA3-BASE`), `scripts/multiview_eval.py` (stage 2),
+`scripts/dump_cameras.py`. Input: the same 24 photos, background removed (grey), square face crops at 504 px. DA3 run per session and on all
+24 at once; once unconditioned, once conditioned on our landmark-driven cameras (intrinsics adjusted for crop/resize).
+Cost: 0.4-0.8 s per session, 1.7 s for 24 images; peak VRAM 1.9-2.4 GiB per session, **3.7 GiB for 24 images** (needs the worker's
+Hunyuan unloaded on the 8 GB GPU; it does not fit beside it).
+The cloud (confident foreground depth) is similarity-aligned to the model by a scale grid + rigid trimmed ICP with a *symmetric* residual.
+(A first version used free-scale ICP, which shrank the cloud onto the mesh and reported a bogus 0.14 %; caught by a cloud-extent check and
+replaced.)
+
+| | cloud-to-model, median % head height | relative camera rotation vs our PnP cameras | repeatability laptop->phone / phone->laptop (corr, variance) |
+|---|---|---|---|
+| DA3 unconditioned, per session | 1.3 - 3.4 | 9 - 13 deg | 0.28 / 0.62 (-60 % / 30 %) |
+| DA3 unconditioned, 24 photos at once | 2.1 | 9.8 deg | |
+| DA3 conditioned on our cameras, per session | 1.9 - 3.2 | (given) | 0.67 / 0.72 (32 % / 46 %) |
+| DA3 conditioned, 24 photos | 1.9 | | |
+| LoFTR + our cameras (experiment 5) | **1.6** | | **0.88 (72 %)** |
+
+Reading: unconditioned DA3 mis-estimates the head's relative rotations by ~10 deg on masked face crops (a lone rotating object with no
+static background is the hard case), and its depth is 1.3-3.4 % from the model with weak cross-camera repeatability. Giving it our
+cameras helps repeatability but the depth is still noisier than LoFTR triangulation. **Not competitive for facial geometry on this data;
+no refinement stage was built on it.** (Metric scale is not established either way.) MapAnything / VGGT / Pi3X / DA3-Giant not run; they
+share the same weakness (rotating object, low-texture skin), so a better use of effort is the LoFTR+flow refinement plus precision frames.
+
+Not attempted: 2DGS / SuGaR / GOF / feed-forward splatting (second suggestion). They need a CUDA rasterizer build and a per-scene optimiser
+on the 8 GB GPU with the worker unloaded, and would need many more well-spread views than 7 photos/session to constrain geometry; the
+precision-capture mode is the prerequisite. Recommended order: precision-capture data -> LoFTR/flow displacement of the prior -> then 2DGS
+initialised from it, if photorealistic rendering or a finer surface is still wanted.
