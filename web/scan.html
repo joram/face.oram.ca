@@ -42,6 +42,7 @@ input[type=email]{min-width:220px}
   <div class="row">
     <button id="start">Start guided capture</button>
     <button id="go" class="hide">Make 3D model</button>
+    <button id="precision" class="alt hide" title="Optional: ~40 s of slow head movement; stores extra sharp frames for higher-detail reconstruction">Add precision frames</button>
     <label>Quality <select id="quality">
       <option value="5,256,1">Fast (single run)</option><option value="5,320,5" selected>Better (5-run blend, cleaner)</option>
     </select></label>
@@ -173,7 +174,7 @@ async function capture(steps){
     }
     $("prompt").textContent="";for(const k in thumbs)thumbs[k].classList.remove("on");
     const ready=REQUIRED.every(n=>shots[n]);
-    $("go").classList.toggle("hide",!ready);
+    $("go").classList.toggle("hide",!ready);$("precision").classList.toggle("hide",!shots.center||!tracker);
     say(ready?"Check the thumbnails (click one to retake it), then make the model.":"Keep going — center, left and right are required.");
   }catch(e){say("Error: "+e.message);$("prompt").textContent=""}
   finally{busy=false;$("start").disabled=false}
@@ -239,13 +240,49 @@ async function sweepAll(){
       await save(s,await toBlob(ent.bmp),{guided:true,sweep:true,fallback,slot:s.name,yaw:+p.yaw.toFixed(1),pitch:+p.pitch.toFixed(1),roll:+p.roll.toFixed(1),blink:+p.blink.toFixed(2),jaw:+p.jaw.toFixed(2),sharp:+p.sharp.toFixed(1),luma:+p.luma.toFixed(0)});
     }
     const ready=REQUIRED.every(n=>shots[n]);
-    $("go").classList.toggle("hide",!ready);
+    $("go").classList.toggle("hide",!ready);$("precision").classList.toggle("hide",!shots.center||!tracker);
     const got=STEPS.length-missing.length;
     say(ready?`Captured ${got}/7 angles (furthest turns: ${Math.round(maxYaw[1]||0)}° left, ${Math.round(Math.abs(maxYaw[-1]||0))}° right). Click a thumbnail to retake one, or make the model.`
             :`Couldn't get a clear left/right turn (${missing.join(", ")}). Click those thumbnails to retake them.`);
   }catch(e){say("Error: "+e.message);$("prompt").textContent="";$("gauge").classList.add("hide")}
   finally{busy=false;$("start").disabled=false}
 }
+
+// Precision capture (optional, after the guided sweep): move the head slowly through left/right and up/down for ~40 s; keep the sharpest
+// frame in every 5° x 5° pose cell, then upload up to 48 well-spread frames (px00..) at native resolution with their pose and quality.
+async function precisionSweep(){
+  busy=true;$("precision").disabled=true;$("start").disabled=true;
+  try{
+    const v=$("cam"),cells=new Map(),T=40000,t0=performance.now();let last=0;
+    $("gauge").classList.add("hide");
+    while(performance.now()-t0<T){
+      await sleep(33);const now=performance.now(),p=tracker.detect();
+      const left=Math.max(0,Math.ceil((T-(now-t0))/1000));
+      $("prompt").textContent="Slowly look left, right, up and down — keep your face in view";
+      if(!p){$("hint").textContent="I can't see your face · "+left+"s";continue}
+      $("hint").textContent=`${cells.size} poses · ${left}s`;
+      if(p.bbox.h<0.2||p.luma<45||p.luma>230||p.jaw>0.3||p.blink>0.5)continue;
+      const key=Math.round(p.yaw/5)+","+Math.round(p.pitch/5),c=cells.get(key);
+      if(now-last>60&&(!c||p.sharp>c.p.sharp*1.15)){last=now;c?.bmp.close();cells.set(key,{p,bmp:await createImageBitmap(v)})}
+    }
+    // greedy spread: sharpest first, never closer than 5° (yaw+pitch) to one already kept
+    const all=[...cells.values()].sort((a,b)=>b.p.sharp-a.p.sharp),keep=[];
+    for(const e of all){if(keep.length>=48)break;if(keep.every(k=>Math.hypot(k.p.yaw-e.p.yaw,k.p.pitch-e.p.pitch)>=5))keep.push(e)}
+    for(const e of all)if(!keep.includes(e))e.bmp.close();
+    keep.sort((a,b)=>a.p.yaw-b.p.yaw);
+    $("prompt").textContent="";$("hint").textContent="";
+    let n=0;
+    for(const e of keep){
+      const name="px"+String(n).padStart(2,"0"),p=e.p,w=e.bmp.width,h=e.bmp.height,blob=await toBlob(e.bmp);e.bmp.close();
+      await j(`/api/jobs/${jobId}/photos/${name}`,{method:"PUT",headers:{"X-Capture-Meta":JSON.stringify({precision:true,w,h,yaw:+p.yaw.toFixed(1),pitch:+p.pitch.toFixed(1),roll:+p.roll.toFixed(1),blink:+p.blink.toFixed(2),jaw:+p.jaw.toFixed(2),sharp:+p.sharp.toFixed(1),luma:+p.luma.toFixed(0)})},body:blob});
+      say(`Uploading precision frames ${++n}/${keep.length}…`);
+    }
+    const ys=keep.map(k=>k.p.yaw),ps=keep.map(k=>k.p.pitch);
+    say(keep.length?`Stored ${keep.length} precision frames (yaw ${Math.round(Math.min(...ys))}…${Math.round(Math.max(...ys))}°, pitch ${Math.round(Math.min(...ps))}…${Math.round(Math.max(...ps))}°). Make the model when ready.`:"No usable frames — try again with your face well lit and centred.");
+  }catch(err){say("Error: "+err.message)}
+  finally{busy=false;$("precision").disabled=false;$("start").disabled=false;$("prompt").textContent="";$("hint").textContent=""}
+}
+$("precision").onclick=precisionSweep;
 $("start").onclick=async()=>{
   jobId=(await j("/api/jobs",{method:"POST"})).id;submitted=false;for(const k in shots)delete shots[k];
   for(const k in thumbs){thumbs[k].classList.remove("ok");thumbs[k].querySelector("img")?.remove()}

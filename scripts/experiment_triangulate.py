@@ -1,7 +1,7 @@
 """Experiment 3: sparse skin-feature triangulation across all photos/sessions with the landmark-driven cameras, compared with the
 model surface (placed among the cameras by experiment 2's shared similarity).
 usage: experiment_triangulate.py MESH.glb exp3.json OUT_PREFIX id=PHOTO_DIR:LANDMARKS.npz ..."""
-import sys, json, itertools, time
+import sys, json, itertools, time, os
 from pathlib import Path
 import numpy as np, trimesh
 from scipy.spatial import cKDTree
@@ -27,14 +27,18 @@ H = np.ptp(Vg[:, 1])
 print(f"{len(cams)} cameras; focal factors {best_f}", flush=True)
 
 t0 = time.time()
-feats = {i: mv.sift(obs[i]) for i in cams}
-print(f"features: {np.mean([len(f[0]) for f in feats.values()]):.0f} per photo ({time.time()-t0:.0f}s)", flush=True)
+MATCHER = os.environ.get("MATCHER", "sift")
+if MATCHER == "sift":
+    feats = {i: mv.sift(obs[i]) for i in cams}
+    print(f"features: {np.mean([len(f[0]) for f in feats.values()]):.0f} per photo ({time.time()-t0:.0f}s)", flush=True)
+else:
+    print("matcher: LoFTR", flush=True)
 yaw = {i: cams[i].yaw_deg() for i in cams}
 rows, pts_all = [], []
 for i, j in itertools.combinations(sorted(cams), 2):
     dy = abs(yaw[i] - yaw[j])
     if not 6 <= dy <= 40: continue
-    a, b, nm = mv.match(feats[i], feats[j])
+    a, b, nm = mv.match(feats[i], feats[j]) if MATCHER == "sift" else mv.loftr_match(obs[i], obs[j])
     Xp, err, ang = mv.triangulate_pair(cams[i], cams[j], a, b)
     same = obs[i].source == obs[j].source
     rows.append(dict(i=i, j=j, same=same, dyaw=dy, cand=nm, ransac=len(a), kept=len(Xp), reproj=float(np.median(err)) if len(err) else None))
@@ -42,9 +46,9 @@ for i, j in itertools.combinations(sorted(cams), 2):
 print(f"{len(rows)} photo pairs ({time.time()-t0:.0f}s)")
 for name, flt in (("same session", True), ("different sessions", False)):
     r = [x for x in rows if x["same"] == flt]
-    if r: print(f"  {name:19s}: {len(r):3d} pairs, matches after ratio+mutual {np.median([x['cand'] for x in r]):.0f}, RANSAC inliers {np.median([x['ransac'] for x in r]):.0f}, "
+    if r: print(f"  {name:19s}: {len(r):3d} pairs, raw matches {np.median([x['cand'] for x in r]):.0f}, RANSAC inliers {np.median([x['ransac'] for x in r]):.0f}, "
                 f"triangulated & kept {np.median([x['kept'] for x in r]):.0f} (median per pair), reprojection {np.median([x['reproj'] for x in r if x['reproj'] is not None]):.2f}px")
-P = np.concatenate([p[0] for p in pts_all]); SAME = np.concatenate([p[1] for p in pts_all])
+P = np.concatenate([p[0] for p in pts_all]); SAME = np.concatenate([p[1] for p in pts_all]); PID = np.concatenate([p[2] for p in pts_all])
 print(f"{len(P)} triangulated points in total")
 
 # compare with the model surface: signed distance via the nearest dense surface sample and its normal
@@ -68,3 +72,20 @@ for a_, (u, v, ttl) in zip(ax, ((0, 1, "front (x,y)"), (2, 1, "side (z,y)"), (0,
     a_.scatter(Q[:, u], Q[:, v], c=c, s=1.5, cmap="coolwarm", vmin=-1.5, vmax=1.5); a_.set_aspect("equal"); a_.set_title(ttl)
 plt.suptitle("triangulated skin features, colour = signed distance to model (% head height)"); plt.savefig(prefix + "_points.png", dpi=80)
 Path(prefix + ".json").write_text(json.dumps({"pairs": rows, "n_points": int(len(P)), "n_plausible": int(inl.sum())}))
+
+# split-half reliability: is the offset from the model a coherent, repeatable surface signal or noise?
+pairs_u = np.unique(PID); rng = np.random.default_rng(0)
+cors, gain = [], []
+for rep in range(20):
+    half = set(rng.choice(pairs_u, len(pairs_u) // 2, replace=False)); A = np.array([p in half for p in PID])
+    good = np.abs(sd) < 3.0
+    a, b = good & A, good & ~A
+    if a.sum() < 50 or b.sum() < 50: continue
+    ta = cKDTree(P[a]); dd, jj = ta.query(P[b], k=12)
+    near = dd.max(1) < 0.06 * H * 1.0                                 # neighbourhood within 6% of head height
+    pred = np.median(sd[a][jj], axis=1)
+    cors.append(np.corrcoef(pred[near], sd[b][near])[0, 1])
+    gain.append(1 - np.mean((sd[b][near] - pred[near]) ** 2) / np.mean(sd[b][near] ** 2))
+print(f"\nsplit-half (disjoint photo pairs): correlation of offset predicted from half A with half B: {np.mean(cors):.2f} (+-{np.std(cors):.2f}); "
+      f"variance of the offset explained: {np.mean(gain):.0%}   [0 = noise, 1 = fully repeatable]")
+np.savez(prefix + "_pts.npz", P=P, sd=sd, pid=PID, H=H)

@@ -77,3 +77,42 @@ Not tried yet (candidates, in order): (a) warp one photo into another through th
 residual with dense optical flow (a photometric displacement of the prior, no feature matching); (b) a learned dense matcher
 (RoMa / LoFTR; GPU, fits the worker image); (c) the plan's section 6 capture changes (25-50 sharp frames, +-20 deg pitch, 5 deg
 spacing), which raise overlap; small baselines help matching a lot.
+
+---
+
+# Experiments 4 and 5 — dense measurement (same 24 photos, landmark-driven cameras)
+
+**4. Warp through the prior + dense flow** (`scripts/experiment_warpflow.py`). Render the placed mesh's depth in the centre photo, warp
+a second photo into it, measure the residual with DIS optical flow, convert to a depth correction, and use it to predict a THIRD photo
+(never used in the estimate) from the centre photo. Local-contrast-normalised L1 over the face, same session. 10 triples (8 distinct;
+two capture slots hold identical frames):
+
+| prediction error of the held-out view | prior depth | fine correction | coarse (sigma 25) | one global offset | random same-size noise |
+|---|---|---|---|---|---|
+| mean | 0.940 | **0.856** | 0.873 | 0.902 | 0.948 |
+
+Fine beats prior in 10/10, fine beats coarse and the global offset in 10/10, noise beats prior in 2/10. Most of the gain is low/mid-frequency
+shape (coarse recovers ~80 % of it), fine detail adds the rest. The corrections are 2-3 % of head height where flow was reliable (25-75 % of
+face pixels). Modest but real.
+
+**5. Learned dense matcher** (LoFTR, kornia `outdoor`, `loftr_match` in `worker/multiview.py`, `MATCHER=loftr` in
+`scripts/experiment_triangulate.py`). Same pairs/cameras/verification as experiment 3:
+
+| | SIFT | LoFTR |
+|---|---|---|
+| triangulated points (126-131 pairs) | 219 | **9,469** |
+| per pair, same session / cross session | 1 / 0 | 124 / 27 |
+| median distance to model, % head height | 2.4 | 1.6 |
+| split-half repeatability, disjoint photo pairs | n/a | corr 0.92, 85 % of variance |
+| strict split: laptop-camera pairs -> phone-camera pairs | n/a | **corr 0.88, 72 %** |
+
+The offset of the matched surface from the model is repeatable across cameras, sessions and photos, i.e. it is a real, coherent disagreement
+(mean abs ~1.6 % of head height, signed median +0.5..0.7 %), not match noise. Caveat: cameras are anchored to the canonical landmark face,
+so a shared bias from that anchor would also repeat; without a physical reference this cannot be separated from true shape error.
+
+**6. Precision capture mode** (web/scan.html `precisionSweep`, API names `px00..px47`): optional 40 s sweep, sharpest frame per 5x5 deg
+pose cell, up to 48 well-spread frames with pose/quality/size meta; worker ignores them for now; `observations.load` reads them.
+Tested end to end with a fake camera (5 frames, limited motion in the clip).
+
+Conclusion so far: warp+flow and LoFTR both give usable multi-view signal where SIFT did not; the next step is a confidence-weighted
+displacement of the face region from LoFTR points (+ flow), judged on held-out photos, then precision frames to raise overlap.

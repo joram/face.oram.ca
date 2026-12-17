@@ -24,6 +24,11 @@ WEB = Path(os.environ.get("WEB_DIR", ROOT / "web"))
 REQUIRED = ("center", "turn_left", "turn_right")          # needed to submit
 YAWS = ("yaw_p20", "yaw_p40", "yaw_n20", "yaw_n40")        # intermediate head turns (+ = person's left), used for texturing
 PHOTOS = REQUIRED + YAWS + ("up", "down")                   # extras are stored for later use
+MAX_PRECISION = 48                                         # precision-capture keyframes per scan: px00 .. px47 (not used by the shape model)
+
+
+def valid_photo(name: str) -> bool:
+    return name in PHOTOS or (re.fullmatch(r"px\d{2}", name) is not None and int(name[2:]) < MAX_PRECISION)
 RESULTS = ("stl", "glb", "obj")
 MAX_MERGE_SCANS = 40                                       # scans pooled in one merge
 MAX_UPLOAD = 12 * 1024 * 1024
@@ -199,7 +204,7 @@ def create_job(session=Depends(get_session)):
 
 @app.put("/api/jobs/{job_id}/photos/{name}")
 async def put_photo(name: str, request: Request, job=Depends(own_job), x_capture_meta: str | None = Header(None)):
-    if name not in PHOTOS:
+    if not valid_photo(name):
         raise HTTPException(404, "unknown photo name")
     if job["status"] != "collecting":
         raise HTTPException(409, "job already submitted")
@@ -275,7 +280,7 @@ def read_file(job_id: str, name: str, t: str | None = Query(None), sid: str | No
     job = job_for_read(job_id, t, sid)
     if name in RESULTS:
         p = job_dir(job) / f"result.{name}"
-    elif name in PHOTOS and sid == job["session_id"]:   # photos: owner only, never via the emailed token
+    elif valid_photo(name) and sid == job["session_id"]:   # photos: owner only, never via the emailed token
         p = job_dir(job) / "photos" / f"{name}.png"
     else:
         raise HTTPException(404)
@@ -339,7 +344,7 @@ def worker_photo(job_id: str, name: str, worker_id: str = Query(...), src: str |
         with pool.connection() as c:
             job = c.execute("select * from jobs where id=%s", (src,)).fetchone()
     p = job_dir(job) / "photos" / f"{name}.png"
-    if name not in PHOTOS or not p.exists():
+    if not valid_photo(name) or not p.exists():
         raise HTTPException(404)
     return FileResponse(p)
 
@@ -696,7 +701,7 @@ def admin_photo(job_id: str, name: str):
         except psycopg.errors.InvalidTextRepresentation:
             job = None
     p = job_dir(job) / "photos" / f"{name}.png" if job else None
-    if name not in PHOTOS or not p or not p.exists():
+    if not valid_photo(name) or not p or not p.exists():
         raise HTTPException(404)
     return FileResponse(p, headers={"Cache-Control": "private, max-age=300"})
 

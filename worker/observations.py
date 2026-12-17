@@ -38,7 +38,8 @@ def load(sources, lm_files, meta=None):
     out = []
     for sid, d in sources.items():
         lm = np.load(lm_files[sid]) if lm_files.get(sid) else None
-        for name, yaw in DEFAULT_YAW.items():
+        names = list(DEFAULT_YAW.items()) + [(f.stem, 0.0) for f in sorted(Path(d).glob("px[0-9][0-9].png"))]    # + precision frames (yaw: unknown, from PnP)
+        for name, yaw in names:
             f = Path(d) / f"{name}.png"
             if not f.exists():
                 continue
