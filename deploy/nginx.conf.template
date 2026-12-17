@@ -19,12 +19,20 @@ server {
         proxy_read_timeout 300s;
     }
 
-    location = /scan  { try_files /scan.html =404; }
-    location = /view  { try_files /view.html =404; }
+    # our own pages / scripts / styles revalidate on every load (ETag), so a deploy is picked up at once; the big vendored
+    # MediaPipe bundle and wasm change rarely and stay cached
+    location = /scan  { add_header Cache-Control "no-cache" always; try_files /scan.html =404; }
+    location = /view  { add_header Cache-Control "no-cache" always; try_files /view.html =404; }
     location = /jobs  { return 301 /; }
-    location = /admin { try_files /admin.html =404; }
+    location = /admin { add_header Cache-Control "no-cache" always; try_files /admin.html =404; }
+
+    location /vendor/ {
+        add_header Cache-Control "public, max-age=604800" always;
+        try_files $uri =404;
+    }
 
     location / {
+        add_header Cache-Control "no-cache" always;
         try_files $uri $uri/ /index.html;
     }
 }
