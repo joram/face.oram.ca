@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#111">
 <title>Face → 3D</title>
 <style>
 :root{color-scheme:dark}
-body{margin:0;font:15px system-ui,sans-serif;background:#111;color:#eee;display:grid;grid-template-columns:1fr 1fr;height:100vh}
+body{margin:0;font:15px system-ui,sans-serif;background:#111;color:#eee;display:grid;grid-template-columns:1fr 1fr;height:100vh;height:100dvh}
 section{display:flex;flex-direction:column;padding:16px;gap:12px;min-height:0}
 h1{font-size:16px;margin:0;font-weight:600}
 .stage{flex:1;min-height:0;background:#000;border-radius:10px;position:relative;overflow:hidden}
@@ -26,7 +26,24 @@ label{font-size:13px;color:#aaa}select{background:#222;color:#eee;border:1px sol
 #gauge b{position:absolute;top:0;bottom:0;background:#2e9d5b99;border-radius:5px}#gauge i{position:absolute;top:-3px;width:4px;height:16px;background:#fff;border-radius:2px;transform:translateX(-2px)}
 #flash{position:absolute;inset:0;background:#fff;opacity:0;transition:opacity .35s;pointer-events:none}
 progress{width:100%;height:10px}input[type=email]{background:#222;color:#eee;border:1px solid #444;border-radius:6px;padding:7px;min-width:220px}
-@media(max-width:800px){body{grid-template-columns:1fr;grid-template-rows:1fr 1fr;height:auto}}
+#viewer canvas{touch-action:none;outline:0}
+button,select,input{-webkit-tap-highlight-color:transparent}
+@media(max-width:800px){
+ body{display:block;height:auto;min-height:100dvh;font-size:16px;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+ section{padding:12px;gap:10px}
+ section+section{border-top:1px solid #222}
+ .stage{flex:none;width:100%;aspect-ratio:3/4;max-height:68dvh}
+ section:nth-of-type(2) .stage{aspect-ratio:1;max-height:75vw}
+ button,select{min-height:44px;font-size:16px}button{padding:10px 18px}
+ input[type=email]{flex:1;min-width:0;min-height:44px;font-size:16px}   /* 16px stops iOS zooming on focus */
+ .row{gap:10px}
+ #start,#go{flex:1 1 auto}
+ a.btn{padding:10px 4px;font-size:16px}
+ #prompt{font-size:19px}#count{font-size:60px}#hint{font-size:14px}#overlay{padding:12px}
+ .strip{gap:5px}.strip div{border-width:2px;border-radius:6px}.strip span{font-size:9px;left:2px}
+ #gauge{width:80%}
+}
+@media(max-width:800px) and (orientation:landscape){.stage{aspect-ratio:16/10;max-height:80dvh}}
 </style>
 <script type="importmap">{"imports":{"three":"./vendor/three.module.js"}}</script>
 </head><body>
@@ -80,7 +97,7 @@ for(const s of STEPS){const d=document.createElement("div");d.innerHTML=`<span>$
 async function init(){
   await j("/api/session",{method:"POST"});
   const me=await j("/api/session"); if(me.email)$("email").value=me.email;
-  try{await (async()=>{const s=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:2560},height:{ideal:1440}},audio:false});$("cam").srcObject=s})();say("Ready. Loading face tracking…");import("./capture.js").then(m=>m.createTracker($("cam"))).then(t=>{tracker=t;say("Ready — guided capture on.")}).catch(e=>{console.warn("face tracking unavailable",e);say("Ready (timer capture; face tracking unavailable).")})}
+  try{await (async()=>{const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:"user",width:{ideal:2560},height:{ideal:1440}},audio:false});$("cam").srcObject=s})();say("Ready. Loading face tracking…");import("./capture.js").then(m=>m.createTracker($("cam"))).then(t=>{tracker=t;say("Ready — guided capture on.")}).catch(e=>{console.warn("face tracking unavailable",e);say("Ready (timer capture; face tracking unavailable).")})}
   catch(e){say("Camera error: "+e.message)}
   const p=new URLSearchParams(location.search);
   if(p.get("job"))return openResult(p.get("job"),p.get("t"));
@@ -292,7 +309,7 @@ import {OrbitControls} from "./vendor/OrbitControls.js";
 import {STLLoader} from "./vendor/STLLoader.js";
 import {GLTFLoader} from "./vendor/GLTFLoader.js";
 const host=document.getElementById("viewer");
-const renderer=new THREE.WebGLRenderer({antialias:true});host.appendChild(renderer.domElement);
+const renderer=new THREE.WebGLRenderer({antialias:true});renderer.setPixelRatio(Math.min(devicePixelRatio||1,2));host.appendChild(renderer.domElement);
 const scene=new THREE.Scene();scene.background=new THREE.Color(0x0a0a0a);
 const camera=new THREE.PerspectiveCamera(35,1,0.1,5000);camera.up.set(0,0,1);   // STL is Z-up
 const controls=new OrbitControls(camera,renderer.domElement);controls.enableDamping=true;controls.autoRotate=true;controls.autoRotateSpeed=1.5;
