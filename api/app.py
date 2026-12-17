@@ -215,6 +215,7 @@ class SubmitIn(BaseModel):
     steps: int = 5
     resolution: int = 320
     ensemble: int = 1      # >= 3: run the model that many times, align on the face and fuse
+    texture: bool = True   # colour the mesh from the capture photos (GLB)
 
 
 @app.post("/api/jobs/{job_id}/submit")
@@ -224,7 +225,8 @@ def submit(body: SubmitIn, job=Depends(own_job)):
     if missing:
         raise HTTPException(422, f"missing photos: {', '.join(missing)}")
     params = {"steps": max(3, min(body.steps, 50)), "resolution": max(128, min(body.resolution, 384)),
-              "ensemble": 1 if body.ensemble < 3 else min(body.ensemble, 7)}
+              "ensemble": 1 if body.ensemble < 3 else min(body.ensemble, 7),
+              "texture": body.texture}
     with pool.connection() as c:
         r = c.execute("""update jobs set status='queued', params=%s, submitted_at=now(), message='Waiting for a worker'
                          where id=%s and status='collecting' returning *""", (Jsonb(params), job["id"])).fetchone()

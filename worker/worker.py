@@ -101,17 +101,45 @@ class Engine:
         from ensemble import ensemble_mesh
         return ensemble_mesh(self.pipe, views, n, steps, res, report)
 
+    def texture(self, mesh, files, rgba, meta, log):
+        """colour the mesh from the capture photos (see texture.py); masks reuse the model-input background removal"""
+        import numpy as np
+        from PIL import Image
+        from texture import View, DEFAULT_YAW, texture_mesh
+        views = []
+        for name, path in files.items():
+            im = Image.open(path).convert("RGB")
+            src = rgba.get(name)
+            if src is None:
+                src = self.rembg(im)
+            mask = np.asarray(src.convert("RGBA"))[..., 3] > 127
+            yaw = (meta.get(name) or {}).get("yaw")
+            views.append(View(name, np.asarray(im, np.float32) / 255, mask,
+                              DEFAULT_YAW[name] if yaw is None else yaw, trusted=yaw is not None))
+        tm, info = texture_mesh(mesh, views, log=log)
+        # glTF COLOR_0 is linear; the photo colours are sRGB
+        c = tm.visual.vertex_colors.astype(np.float64) / 255
+        lin = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+        lin[:, 3] = 1.0
+        import trimesh
+        return trimesh.Trimesh(tm.vertices, tm.faces, vertex_colors=(lin * 255).round().astype(np.uint8), process=False), info
+
     def run(self, job, tmp: Path):
         from PIL import Image
         jid, params = job["id"], job["params"]
-        views = {}
-        names = [n for n in job["photos"] if n in VIEW_OF]
+        views, rgba, files = {}, {}, {}
+        want_tex = bool(params.get("texture", True))
+        from texture import DEFAULT_YAW
+        names = [n for n in job["photos"] if n in VIEW_OF or (want_tex and n in DEFAULT_YAW)]
         for i, name in enumerate(names):
             report(jid, 0.03 + 0.12 * i / len(names), f"Downloading {name}")
-            p = tmp / f"{name}.png"
-            p.write_bytes(api("GET", f"/api/worker/jobs/{jid}/photos/{name}", params={"worker_id": WORKER_ID}).content)
-            report(jid, 0.05 + 0.12 * (i + .5) / len(names), f"Removing background: {name}")
-            views[VIEW_OF[name]] = self.rembg(Image.open(p).convert("RGB"))
+            files[name] = tmp / f"{name}.png"
+            files[name].write_bytes(api("GET", f"/api/worker/jobs/{jid}/photos/{name}", params={"worker_id": WORKER_ID}).content)
+        model_names = [n for n in names if n in VIEW_OF]
+        for i, name in enumerate(model_names):
+            report(jid, 0.05 + 0.12 * (i + .5) / len(model_names), f"Removing background: {name}")
+            rgba[name] = self.rembg(Image.open(files[name]).convert("RGB"))
+            views[VIEW_OF[name]] = rgba[name]
         image = views["front"] if len(views) == 1 else views
         steps = int(params.get("steps", 5))
 
@@ -131,7 +159,14 @@ class Engine:
                                  generator=self.torch.manual_seed(1234), callback=cb, callback_steps=1)[0]
         report(jid, 0.85, "Exporting meshes")
         out = {"glb": tmp / "face.glb", "obj": tmp / "face.obj", "stl": tmp / "face.stl"}
-        mesh.export(str(out["glb"]))
+        colored = None
+        if want_tex and len(files) >= 2:
+            try:
+                colored = self.texture(mesh, files, rgba, job.get("meta") or {}, lambda m: report(jid, 0.86, m))
+                print(f"[{jid[:8]}] texture {colored[1]}", flush=True)
+            except Exception:
+                traceback.print_exc()          # texturing is a bonus: never fail the job over it
+        (colored[0] if colored else mesh).export(str(out["glb"]), include_normals=True)
         mesh.export(str(out["obj"]))
         write_stl(mesh, out["stl"])
         self.torch.cuda.empty_cache()
