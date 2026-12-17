@@ -23,7 +23,7 @@ a{color:#8ab4ff}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;marg
 .mem span{background:#222;border-radius:14px;padding:3px 10px;font-size:13px}
 progress{width:160px;height:8px}
 </style></head><body>
-<div id="login" class="hide"><h1>Admin</h1><input id="pw" type="password" placeholder="Password" autocomplete="current-password"><button id="go">Log in</button><div id="lmsg" class="muted"></div></div>
+<div id="login" class="hide"><h1>Admin</h1><form id="lf" onsubmit="return false" style="display:contents"><input id="pw" type="password" placeholder="Password" autocomplete="current-password"><button id="go" type="submit">Log in</button></form><div id="lmsg" class="muted"></div></div>
 <div id="app" class="hide">
   <div class="row"><h1 style="margin:0;flex:1">Face → 3D admin</h1><a href="/">capture page</a><button class="alt" id="out">Log out</button></div>
   <div class="muted" id="msg"></div>
@@ -52,7 +52,7 @@ let data={sessions:[],groups:[]}, sel=new Set(), timer=null;
 
 function showLogin(){$("app").classList.add("hide");$("login").classList.remove("hide");clearInterval(timer);$("pw").focus()}
 async function login(){try{await post("/api/admin/login",{password:$("pw").value});$("pw").value="";start()}catch(e){$("lmsg").textContent=e.message}}
-$("go").onclick=login;$("pw").onkeydown=e=>e.key==="Enter"&&login();
+$("go").onclick=login;$("pw").addEventListener("keydown",e=>{if(e.key==="Enter")login()});
 $("out").onclick=async()=>{await post("/api/admin/logout");showLogin()};
 
 async function start(){try{await api("/api/admin/me")}catch{return}
