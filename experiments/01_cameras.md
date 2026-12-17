@@ -148,3 +148,33 @@ Not attempted: 2DGS / SuGaR / GOF / feed-forward splatting (second suggestion). 
 on the 8 GB GPU with the worker unloaded, and would need many more well-spread views than 7 photos/session to constrain geometry; the
 precision-capture mode is the prerequisite. Recommended order: precision-capture data -> LoFTR/flow displacement of the prior -> then 2DGS
 initialised from it, if photorealistic rendering or a finer surface is still wanted.
+
+---
+
+# Experiment 7 — dense precision frames + displacement of the prior (scan fde5ef07, laptop webcam)
+
+Data: one scan with the guided 7 photos + 48 precision frames (44 with a detectable face; yaw -31..+56, pitch -19..+29). 49 cameras by PnP
+(focal 0.57 x long side), model placed by one shared similarity (head IoU 0.87). Code: `scripts/experiment_precision.py`,
+`worker/refine_surface.py` (robust, support-tapered normal displacement of the face region), `scripts/exp_common.py`.
+Test: every 5th precision frame (9 photos) is held out of matching/triangulation/displacement; its two-three nearest training photos are
+warped into it through the model's depth, local-contrast L1 over the face box (26 predictions). Control: the same displacement values
+shuffled among the supported vertices.
+
+* LoFTR on 472 pose-near pairs (3-30 deg): raw 149 matches, 110 verified, 68 kept per pair; **64,619 triangulated points** (earlier 7-photo/4-scan data: 9,469).
+* Displacement is tiny: median 0.15-0.31 %, p90 0.36-0.75 % of head height (about 0.4-0.8 mm and 0.9-1.9 mm for a 25 cm head) on 13-27 k vertices.
+
+| displacement settings | prior error | displaced | shuffled control | displaced beats prior / control beats prior |
+|---|---|---|---|---|
+| radius 2 %, support 40, MAD gate 0.8 % | 0.5986 | **0.5885** | 0.6045 | 77 % / 19 % |
+| radius 1.2 %, support 20, MAD 1.2 % | 0.6081 | 0.6017 | 0.6081 | 88 % / 50 % |
+| radius 2 %, support 15, MAD 1.2 %, min 6 pts, smooth 3 | 0.5980 | 0.5916 | 0.6037 | 65 % / 27 % |
+| radius 3 %, support 60, MAD 0.6 %, clip 2 % | 0.5945 | 0.5940 | 0.5978 | 50 % / 46 % |
+
+(The prior's own error differs a little between rows because the model placement and PnP RANSAC are re-fit each run.)
+
+Reading: with dense, well-spread frames the multi-view points are plentiful and the displacement predicts held-out photos better than the
+prior in most settings (+ the shuffled control does not), so the signal is real, but the gain is about 1 % of the photometric error and the
+moves are sub-millimetre to ~2 mm: **not a visible geometry improvement yet.** Weak spots: the cameras (landmark PnP, ~1 px) limit how fine
+a displacement can be trusted; the photometric score is a coarse proxy; one subject, one session, no physical reference. Next levers, in
+order: bundle-adjust the cameras on the LoFTR matches (tightens everything downstream), multi-view tracks instead of pairs, then repeat the
+displacement and look at the result at close range; capture is no longer the bottleneck (the precision mode delivers).
