@@ -1,5 +1,5 @@
 """Face -> 3D API. Collects photos into jobs (Postgres-backed); a separate GPU worker consumes them."""
-import hmac, io, os, re, secrets
+import hmac, io, json, os, re, secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -180,7 +180,7 @@ def create_job(session=Depends(get_session)):
 
 
 @app.put("/api/jobs/{job_id}/photos/{name}")
-async def put_photo(name: str, request: Request, job=Depends(own_job)):
+async def put_photo(name: str, request: Request, job=Depends(own_job), x_capture_meta: str | None = Header(None)):
     if name not in PHOTOS:
         raise HTTPException(404, "unknown photo name")
     if job["status"] != "collecting":
@@ -196,16 +196,24 @@ async def put_photo(name: str, request: Request, job=Depends(own_job)):
     path = job_dir(job) / "photos" / f"{name}.png"
     path.parent.mkdir(parents=True, exist_ok=True)
     img.save(path)
+    meta = None
+    if x_capture_meta and len(x_capture_meta) < 2000:
+        try:
+            meta = json.loads(x_capture_meta)
+            meta = meta if isinstance(meta, dict) else None
+        except ValueError:
+            meta = None
     with pool.connection() as c:
-        c.execute("""insert into job_files(job_id,name,kind,bytes) values (%s,%s,'photo',%s)
-                     on conflict (job_id,name) do update set bytes=excluded.bytes, created_at=now()""",
-                  (job["id"], name, path.stat().st_size))
+        c.execute("""insert into job_files(job_id,name,kind,bytes,meta) values (%s,%s,'photo',%s,%s)
+                     on conflict (job_id,name) do update set bytes=excluded.bytes, meta=excluded.meta, created_at=now()""",
+                  (job["id"], name, path.stat().st_size, Jsonb(meta) if meta else None))
     return {"name": name}
 
 
 class SubmitIn(BaseModel):
     steps: int = 5
     resolution: int = 320
+    ensemble: int = 1      # >= 3: run the model that many times, align on the face and fuse
 
 
 @app.post("/api/jobs/{job_id}/submit")
@@ -214,7 +222,8 @@ def submit(body: SubmitIn, job=Depends(own_job)):
     missing = [n for n in REQUIRED if n not in have]
     if missing:
         raise HTTPException(422, f"missing photos: {', '.join(missing)}")
-    params = {"steps": max(3, min(body.steps, 50)), "resolution": max(128, min(body.resolution, 384))}
+    params = {"steps": max(3, min(body.steps, 50)), "resolution": max(128, min(body.resolution, 384)),
+              "ensemble": 1 if body.ensemble < 3 else min(body.ensemble, 7)}
     with pool.connection() as c:
         r = c.execute("""update jobs set status='queued', params=%s, submitted_at=now(), message='Waiting for a worker'
                          where id=%s and status='collecting' returning *""", (Jsonb(params), job["id"])).fetchone()
@@ -274,7 +283,13 @@ def claim(worker_id: str = Query(...), response: Response = None):
             return Response(status_code=204)
         email = c.execute("select email from sessions where id=%s", (job["session_id"],)).fetchone()["email"]
     return {"id": str(job["id"]), "params": job["params"], "email": email, "access_token": job["access_token"],
-            "photos": files_of(job["id"], "photo")}
+            "photos": files_of(job["id"], "photo"), "meta": photo_meta(job["id"])}
+
+
+def photo_meta(job_id):
+    with pool.connection() as c:
+        rows = c.execute("select name, meta from job_files where job_id=%s and kind='photo'", (job_id,)).fetchall()
+    return {r["name"]: r["meta"] for r in rows if r["meta"]}
 
 
 def worker_job(job_id: str, worker_id: str):

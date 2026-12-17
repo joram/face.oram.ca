@@ -1,3 +1,4 @@
+.DEFAULT_GOAL := build
 REGISTRY ?= joram87
 TAG      ?= latest
 SHA      := $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
@@ -5,12 +6,15 @@ NAS      ?= 192.168.1.123
 NAS_DIR  ?= /home/john/projects/nas
 IMAGES   := face-web face-api face-worker
 
+web-vendor: ; scripts/fetch_web_vendor.sh
+
 # --- publish: build and push face-web, face-api, face-worker (tags: $(TAG) and git sha) ---
-.PHONY: publish build $(addprefix build-,$(IMAGES)) $(addprefix push-,$(IMAGES))
+.PHONY: web-vendor publish build $(addprefix build-,$(IMAGES)) $(addprefix push-,$(IMAGES))
 build: $(addprefix build-,$(IMAGES))
 publish: $(addprefix push-,$(IMAGES))
 
-build-face-web:    ; docker build -f Dockerfile.web    -t $(REGISTRY)/face-web:$(TAG)    -t $(REGISTRY)/face-web:$(SHA)    .
+build-face-web: web-vendor
+	docker build -f Dockerfile.web    -t $(REGISTRY)/face-web:$(TAG)    -t $(REGISTRY)/face-web:$(SHA)    .
 build-face-api:    ; docker build -f Dockerfile.api    -t $(REGISTRY)/face-api:$(TAG)    -t $(REGISTRY)/face-api:$(SHA)    .
 build-face-worker: ; docker build -f Dockerfile.worker -t $(REGISTRY)/face-worker:$(TAG) -t $(REGISTRY)/face-worker:$(SHA) .
 $(addprefix push-,$(IMAGES)): push-%: build-%

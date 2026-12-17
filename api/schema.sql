@@ -37,3 +37,5 @@ create table if not exists job_files (
   created_at timestamptz not null default now(),
   primary key (job_id, name)
 );
+
+alter table job_files add column if not exists meta jsonb;   -- capture-time pose/quality data for photos

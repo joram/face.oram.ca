@@ -97,6 +97,10 @@ class Engine:
             MODEL, subfolder=SUBFOLDER, variant="fp16", use_safetensors=True, device="cuda")
         self.pipe.enable_flashvdm()
 
+    def ensemble(self, views, n, steps, res, report):
+        from ensemble import ensemble_mesh
+        return ensemble_mesh(self.pipe, views, n, steps, res, report)
+
     def run(self, job, tmp: Path):
         from PIL import Image
         jid, params = job["id"], job["params"]
@@ -111,14 +115,20 @@ class Engine:
         image = views["front"] if len(views) == 1 else views
         steps = int(params.get("steps", 5))
 
-        def cb(i, t, outputs):
-            report(jid, 0.2 + 0.6 * (i + 1) / steps, f"Diffusion step {i + 1}/{steps}")
+        n_ens = int(params.get("ensemble", 1))
+        res = int(params.get("resolution", 320))
+        if n_ens >= 3:
+            mesh, info = self.ensemble(image if isinstance(image, dict) else {"front": image}, n_ens, steps, res,
+                                       lambda f, m: report(jid, 0.2 + 0.63 * f, m))
+            print(f"[{jid[:8]}] ensemble {info}", flush=True)
+        else:
+            def cb(i, t, outputs):
+                report(jid, 0.2 + 0.6 * (i + 1) / steps, f"Diffusion step {i + 1}/{steps}")
 
-        report(jid, 0.2, f"Generating from {len(views)} view(s)")
-        with self.torch.inference_mode():
-            mesh = self.pipe(image=image, num_inference_steps=steps,
-                             octree_resolution=int(params.get("resolution", 320)), num_chunks=20000,
-                             generator=self.torch.manual_seed(1234), callback=cb, callback_steps=1)[0]
+            report(jid, 0.2, f"Generating from {len(views)} view(s)")
+            with self.torch.inference_mode():
+                mesh = self.pipe(image=image, num_inference_steps=steps, octree_resolution=res, num_chunks=20000,
+                                 generator=self.torch.manual_seed(1234), callback=cb, callback_steps=1)[0]
         report(jid, 0.85, "Exporting meshes")
         out = {"glb": tmp / "face.glb", "obj": tmp / "face.obj", "stl": tmp / "face.stl"}
         mesh.export(str(out["glb"]))

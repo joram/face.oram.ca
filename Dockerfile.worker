@@ -25,6 +25,6 @@ RUN python -c "from huggingface_hub import snapshot_download as d; d('tencent/Hu
     && python -c "from rembg import new_session; new_session()"
 
 WORKDIR /app
-COPY worker/worker.py .
+COPY worker/*.py .
 ENV HF_HUB_OFFLINE=1
 CMD ["python", "worker.py"]
