@@ -306,8 +306,8 @@ def claim(worker_id: str = Query(...), response: Response = None):
         email = row["email"] if row else None
     out = {"id": str(job["id"]), "params": job["params"], "email": email, "access_token": job["access_token"],
            "photos": files_of(job["id"], "photo"), "meta": photo_meta(job["id"])}
-    if job["kind"] == "aggregate":     # capture sets of the group's sessions, primary first
-        out["sources"] = [{"id": sid, "photos": files_of(sid, "photo"), "meta": photo_meta(sid)}
+    if job["kind"] in ("aggregate", "merge"):     # source scans (aggregate: capture sets; merge: finished models), primary first
+        out["sources"] = [{"id": sid, "photos": files_of(sid, "photo"), "results": files_of(sid, "result"), "meta": photo_meta(sid)}
                           for sid in (x["job"] for x in job["params"].get("sources", []))]
     return out
 
@@ -330,12 +330,26 @@ def worker_job(job_id: str, worker_id: str):
 def worker_photo(job_id: str, name: str, worker_id: str = Query(...), src: str | None = Query(None)):
     job = worker_job(job_id, worker_id)
     if src:                            # aggregate job: photos live in the source capture jobs listed in its params
-        if job["kind"] != "aggregate" or src not in [x["job"] for x in job["params"].get("sources", [])]:
+        if job["kind"] not in ("aggregate", "merge") or src not in [x["job"] for x in job["params"].get("sources", [])]:
             raise HTTPException(404)
         with pool.connection() as c:
             job = c.execute("select * from jobs where id=%s", (src,)).fetchone()
     p = job_dir(job) / "photos" / f"{name}.png"
     if name not in PHOTOS or not p.exists():
+        raise HTTPException(404)
+    return FileResponse(p)
+
+
+@app.get("/api/worker/jobs/{job_id}/results/{name}", dependencies=[Depends(require_worker)])
+def worker_result(job_id: str, name: str, worker_id: str = Query(...), src: str = Query(...)):
+    """a merge job reads the finished models of its source scans"""
+    job = worker_job(job_id, worker_id)
+    if job["kind"] != "merge" or src not in [x["job"] for x in job["params"].get("sources", [])] or name not in RESULTS:
+        raise HTTPException(404)
+    with pool.connection() as c:
+        srcjob = c.execute("select * from jobs where id=%s", (src,)).fetchone()
+    p = job_dir(srcjob) / f"result.{name}"
+    if not p.exists():
         raise HTTPException(404)
     return FileResponse(p)
 
@@ -467,6 +481,7 @@ def admin_overview():
                              order by j.created_at desc""").fetchall()
         groups = c.execute("select * from groups order by created_at").fetchall()
         aggs = c.execute("select * from jobs where kind='aggregate' order by created_at desc").fetchall()
+        merges = c.execute("select * from jobs where kind='merge' order by created_at desc").fetchall()
         files = {}
         for r in c.execute("select job_id, name, kind from job_files").fetchall():
             files.setdefault(str(r["job_id"]), []).append((r["name"], r["kind"]))
@@ -476,6 +491,7 @@ def admin_overview():
         by_s.setdefault(j["spub"], []).append({**_admin_job(j, [n for n, k in f if k == "result"]),
                                                "photos": sorted(n for n, k in f if k == "photo")})
     return {
+        "merges": [_admin_job(m, [n for n, k in files.get(str(m["id"]), []) if k == "result"]) for m in merges],
         "sessions": [{"id": s["id"], "email": s["email"], "created_at": s["created_at"], "group_id": str(s["group_id"]) if s["group_id"] else None,
                       "jobs": by_s.get(s["id"], [])} for s in sessions],
         "groups": [{"id": str(g["id"]), "name": g["name"], "created_at": g["created_at"],
@@ -536,7 +552,7 @@ def admin_delete_sessions(body: DeleteIn):
     deleted, refused = 0, []
     with pool.connection() as c:
         busy_sources = set()
-        for a in c.execute("select params from jobs where kind='aggregate' and status in ('queued','running')").fetchall():
+        for a in c.execute("select params from jobs where kind in ('aggregate','merge') and status in ('queued','running')").fetchall():
             busy_sources |= {x["job"] for x in a["params"].get("sources", [])}
         for pub in body.sessions[:200]:
             sid = _sid(c, pub)
@@ -561,7 +577,7 @@ def admin_delete_jobs(body: DeleteJobsIn):
     deleted, refused = 0, []
     with pool.connection() as c:
         busy_sources = set()
-        for a in c.execute("select params from jobs where kind='aggregate' and status in ('queued','running')").fetchall():
+        for a in c.execute("select params from jobs where kind in ('aggregate','merge') and status in ('queued','running')").fetchall():
             busy_sources |= {x["job"] for x in a["params"].get("sources", [])}
         for jid in body.jobs[:200]:
             try:
@@ -635,11 +651,72 @@ def admin_cancel(job_id: str):
     with pool.connection() as c:
         try:
             r = c.execute("""update jobs set status='failed', error='Cancelled by admin', message='Cancelled', worker_id=null, finished_at=now()
-                             where id=%s and kind='aggregate' and status in ('queued','running') returning id""", (job_id,)).fetchone()
+                             where id=%s and kind in ('aggregate','merge') and status in ('queued','running') returning id""", (job_id,)).fetchone()
         except psycopg.errors.InvalidTextRepresentation:
             r = None
     if not r:
-        raise HTTPException(409, "not a queued or running aggregate")
+        raise HTTPException(409, "not a queued or running aggregate/merge")
+    return {"ok": True}
+
+
+class MergeIn(BaseModel):
+    jobs: list[str]               # scans to merge; the first is the reference (alignment, texture, eye landmarks)
+    label: str = ""
+    resolution: int = 256
+
+
+@app.post("/api/admin/merges", dependencies=[Depends(require_admin)])
+def admin_merge(body: MergeIn):
+    """a merging job: fuse the finished models of the listed scans into one (see worker/merge.py)"""
+    ids = list(dict.fromkeys(body.jobs))[:MAX_AGG_SETS]
+    with pool.connection() as c:
+        sources, bad = [], []
+        for jid in ids:
+            try:
+                j = c.execute("select j.*, s.email from jobs j left join sessions s on s.id=j.session_id where j.id=%s", (jid,)).fetchone()
+            except psycopg.errors.InvalidTextRepresentation:
+                j = None
+            have = {r["name"] for r in c.execute("select name from job_files where job_id=%s and kind='result'", (jid,)).fetchall()} if j else set()
+            if not j or j["kind"] != "single" or j["status"] != "done" or "glb" not in have:
+                bad.append(jid[:8]); continue
+            sources.append({"job": str(j["id"]), "email": j["email"]})
+        if bad:
+            raise HTTPException(422, f"not finished single scans with a model: {', '.join(bad)}")
+        if len(sources) < 2:
+            raise HTTPException(422, "pick at least 2 finished scans")
+        params = {"merge": True, "label": body.label.strip()[:80], "resolution": max(128, min(body.resolution, 320)),
+                  "sources": sources, "texture": True}
+        jid = c.execute("select gen_random_uuid() as id").fetchone()["id"]
+        folder = f"merge_{jid}"
+        c.execute("""insert into jobs(id, session_id, kind, access_token, folder, status, params, submitted_at, message)
+                     values (%s,null,'merge',%s,%s,'queued',%s,now(),'Waiting for a worker')""",
+                  (jid, secrets.token_urlsafe(24), folder, Jsonb(params)))
+    (DATA / folder).mkdir(parents=True, exist_ok=True)
+    return {"id": str(jid), "sources": len(sources)}
+
+
+@app.post("/api/admin/jobs/{job_id}/restart", dependencies=[Depends(require_admin)])
+def admin_restart(job_id: str):
+    """put a cancelled or failed job back in the queue with its original parameters"""
+    with pool.connection() as c:
+        try:
+            j = c.execute("select * from jobs where id=%s", (job_id,)).fetchone()
+        except psycopg.errors.InvalidTextRepresentation:
+            j = None
+        if not j or j["status"] != "failed" or not j["submitted_at"]:
+            raise HTTPException(409, "only a cancelled or failed, submitted job can be restarted")
+        if j["kind"] in ("aggregate", "merge"):      # the scans it reads must still be there
+            for src in j["params"].get("sources", []):
+                r = c.execute("select status from jobs where id=%s", (src["job"],)).fetchone()
+                if not r:
+                    raise HTTPException(409, "one of its source scans has been deleted")
+        else:
+            have = set(files_of(j["id"], "photo"))
+            if not all(n in have for n in REQUIRED):
+                raise HTTPException(409, "its photos are gone")
+        c.execute("""update jobs set status='queued', progress=0, error=null, message='Waiting for a worker', worker_id=null, attempts=0,
+                            claimed_at=null, heartbeat_at=null, finished_at=null, emailed_at=null, email_error=null, submitted_at=now()
+                     where id=%s and status='failed'""", (j["id"],))
     return {"ok": True}
 
 

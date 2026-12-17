@@ -173,10 +173,13 @@ class Engine:
         res, steps = int(params.get("resolution", 320)), int(params.get("steps", 5))
         mesh, info = self.ensemble(sets, n_ens, steps, res, lambda f, m: report(jid, 0.2 + 0.63 * f, m))
         print(f"[{jid[:8]}] aggregate ensemble {info}", flush=True)
-        meta0 = (srcs[0].get("meta") or {})
+        return self.finish_scan(jid, mesh, prim_files, prim_rgba, srcs[0].get("meta") or {}, tmp)
+
+    def finish_scan(self, jid, mesh, files, rgba, meta0, tmp):
+        """eyes prior + texture from the reference photos + exports (shared by aggregate and merge jobs)"""
         try:
             report(jid, 0.84, "Shaping eyes")
-            mesh, finfo = self.flame_eyes(mesh, prim_files, prim_rgba, meta0, lambda m: None)
+            mesh, finfo = self.flame_eyes(mesh, files, rgba, meta0, lambda m: None)
             print(f"[{jid[:8]}] flame {finfo}", flush=True)
         except Exception:
             traceback.print_exc()
@@ -184,7 +187,7 @@ class Engine:
         out = {"glb": tmp / "face.glb", "obj": tmp / "face.obj", "stl": tmp / "face.stl"}
         colored = None
         try:
-            colored = self.texture(mesh, prim_files, prim_rgba, meta0, lambda m: report(jid, 0.86, m))
+            colored = self.texture(mesh, files, rgba, meta0, lambda m: report(jid, 0.86, m))
             print(f"[{jid[:8]}] texture {colored[1]}", flush=True)
         except Exception:
             traceback.print_exc()
@@ -194,10 +197,31 @@ class Engine:
         self.torch.cuda.empty_cache()
         return out
 
+    def run_merge(self, job, tmp: Path):
+        """fuse the finished models of the listed scans (CPU geometry, see merge.py); the first scan is the reference:
+        its photos supply the texture and the eye landmarks"""
+        import trimesh
+        from merge import merge_meshes
+        from texture import DEFAULT_YAW
+        jid, params = job["id"], job["params"]
+        srcs, meshes, files = job["sources"], [], {}
+        for k, src in enumerate(srcs):
+            report(jid, 0.02 + 0.12 * k / len(srcs), f"Downloading model {k + 1}/{len(srcs)}")
+            f = tmp / f"m{k}.glb"
+            f.write_bytes(api("GET", f"/api/worker/jobs/{jid}/results/glb", params={"worker_id": WORKER_ID, "src": src["id"]}).content)
+            meshes.append(trimesh.load(str(f), force="mesh"))
+        for name in [n for n in srcs[0]["photos"] if n in DEFAULT_YAW]:
+            f = tmp / f"{name}.png"
+            f.write_bytes(api("GET", f"/api/worker/jobs/{jid}/photos/{name}", params={"worker_id": WORKER_ID, "src": srcs[0]["id"]}).content)
+            files[name] = f
+        mesh, info = merge_meshes(meshes, res=int(params.get("resolution", 256)), report=lambda f, m: report(jid, 0.15 + 0.68 * f, m))
+        print(f"[{jid[:8]}] merge {info}", flush=True)
+        return self.finish_scan(jid, mesh, files, {}, srcs[0].get("meta") or {}, tmp)
+
     def run(self, job, tmp: Path):
         from PIL import Image
         if job.get("sources"):
-            return self.run_aggregate(job, tmp)
+            return self.run_merge(job, tmp) if job["params"].get("merge") else self.run_aggregate(job, tmp)
         jid, params = job["id"], job["params"]
         views, rgba, files = {}, {}, {}
         want_tex = bool(params.get("texture", True))
