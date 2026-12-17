@@ -19,6 +19,7 @@ server {
         proxy_read_timeout 300s;
     }
 
+    location = /jobs { try_files /jobs.html =404; }
     location = /admin { try_files /admin.html =404; }
 
     location / {

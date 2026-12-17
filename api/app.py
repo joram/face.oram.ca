@@ -146,6 +146,21 @@ def read_session(session=Depends(get_session)):
     return {"email": session["email"], "jobs": [public(j) for j in jobs]}
 
 
+@app.get("/api/jobs")
+def list_jobs(session=Depends(get_session)):
+    """every job of this session (the /jobs.html page); other people's jobs are never visible"""
+    with pool.connection() as c:
+        jobs = c.execute("select * from jobs where session_id=%s order by created_at desc limit 500", (session["id"],)).fetchall()
+        files = {}
+        for r in c.execute("select f.job_id, f.name, f.kind from job_files f join jobs j on j.id=f.job_id where j.session_id=%s", (session["id"],)).fetchall():
+            files.setdefault(str(r["job_id"]), []).append((r["name"], r["kind"]))
+    out = []
+    for j in jobs:
+        f = files.get(str(j["id"]), [])
+        out.append({**public(j, [n for n, k in f if k == "result"]), "photos": sorted(n for n, k in f if k == "photo")})
+    return {"email": session["email"], "jobs": out}
+
+
 class EmailIn(BaseModel):
     email: str
 
