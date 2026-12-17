@@ -3,6 +3,10 @@ server {
     root /usr/share/nginx/html;
     index index.html;
 
+    # ES modules must be served with a JavaScript MIME type (stock nginx maps .mjs to octet-stream)
+    include /etc/nginx/mime.types;
+    types { text/javascript mjs; }
+
     # photos in, STL results out (the worker PUTs files up to ~200 MB)
     client_max_body_size 256m;
 
