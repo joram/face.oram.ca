@@ -9,6 +9,9 @@ services:
       - API_URL=https://face.oram.ca
       - PUBLIC_BASE_URL=https://face.oram.ca
       - SMTP_STARTTLS=1
+    volumes:   # optional FLAME eye prior (non-commercial licence: local files only); without them jobs run on the plain mesh
+      - ../data/flame/flame2023.npz:/prior/flame/flame2023.npz:ro
+      - ../web/vendor/mediapipe/face_landmarker.task:/prior/face_landmarker.task:ro
     deploy:
       resources:
         reservations:

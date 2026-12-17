@@ -13,6 +13,7 @@ API = os.environ.get("API_URL", "http://127.0.0.1:8001").rstrip("/")
 KEY = os.environ["WORKER_API_KEY"]
 PUBLIC_URL = os.environ.get("PUBLIC_BASE_URL", API).rstrip("/")
 WORKER_ID = os.environ.get("WORKER_ID", f"{socket.gethostname()}-{uuid.uuid4().hex[:6]}")
+PRIOR_DIR = Path(os.environ.get("PRIOR_DIR", "/prior"))     # optional FLAME files + face_landmarker.task (mounted)
 POLL = float(os.environ.get("POLL_SECONDS", "3"))
 SMTP_HOST = os.environ.get("SMTP_HOST", "")
 SMTP_PORT = int(os.environ.get("SMTP_PORT", "25"))
@@ -101,11 +102,10 @@ class Engine:
         from ensemble import ensemble_mesh
         return ensemble_mesh(self.pipe, views, n, steps, res, report)
 
-    def texture(self, mesh, files, rgba, meta, log):
-        """colour the mesh from the capture photos (see texture.py); masks reuse the model-input background removal"""
+    def photo_views(self, files, rgba, meta):
         import numpy as np
         from PIL import Image
-        from texture import View, DEFAULT_YAW, texture_mesh
+        from texture import View, DEFAULT_YAW
         views = []
         for name, path in files.items():
             im = Image.open(path).convert("RGB")
@@ -116,6 +116,25 @@ class Engine:
             yaw = (meta.get(name) or {}).get("yaw")
             views.append(View(name, np.asarray(im, np.float32) / 255, mask,
                               DEFAULT_YAW[name] if yaw is None else yaw, trusted=yaw is not None))
+        return views
+
+    def flame_eyes(self, mesh, files, rgba, meta, log):
+        """optional geometry prior: needs the FLAME files mounted at PRIOR_DIR (non-commercial licence, never baked in)"""
+        fl, task = PRIOR_DIR / "flame" / "flame2023.npz", PRIOR_DIR / "face_landmarker.task"
+        if not (fl.exists() and task.exists()):
+            return mesh, {"flame": "not mounted"}
+        import flame_prior
+        views = self.photo_views(files, rgba, meta)
+        lm = flame_prior.landmarks(files, task)
+        new, info = flame_prior.flame_eyes(mesh, views, lm, fl, log=log)
+        return new, info
+
+    def texture(self, mesh, files, rgba, meta, log):
+        """colour the mesh from the capture photos (see texture.py); masks reuse the model-input background removal"""
+        import numpy as np
+        from PIL import Image
+        from texture import texture_mesh
+        views = self.photo_views(files, rgba, meta)
         tm, info = texture_mesh(mesh, views, log=log)
         # glTF COLOR_0 is linear; the photo colours are sRGB
         c = tm.visual.vertex_colors.astype(np.float64) / 255
@@ -157,6 +176,13 @@ class Engine:
             with self.torch.inference_mode():
                 mesh = self.pipe(image=image, num_inference_steps=steps, octree_resolution=res, num_chunks=20000,
                                  generator=self.torch.manual_seed(1234), callback=cb, callback_steps=1)[0]
+        if want_tex and len(files) >= 3 and params.get("flame", True):
+            try:
+                report(jid, 0.84, "Shaping eyes")
+                mesh, finfo = self.flame_eyes(mesh, files, rgba, job.get("meta") or {}, lambda m: None)
+                print(f"[{jid[:8]}] flame {finfo}", flush=True)
+            except Exception:
+                traceback.print_exc()          # optional prior: keep the plain mesh
         report(jid, 0.85, "Exporting meshes")
         out = {"glb": tmp / "face.glb", "obj": tmp / "face.obj", "stl": tmp / "face.stl"}
         colored = None

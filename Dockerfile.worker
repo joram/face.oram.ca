@@ -26,6 +26,9 @@ RUN python -c "from huggingface_hub import snapshot_download as d; d('tencent/Hu
 
 # scipy (ensemble alignment) is installed after the weight bake so adding deps never re-downloads the weights
 RUN uv pip install scipy
+# optional FLAME eye prior: MediaPipe landmarks, rtree for exact point-to-surface queries (FLAME data itself is mounted, not baked)
+RUN uv pip install mediapipe rtree
+RUN apt-get update && apt-get install -y --no-install-recommends libegl1 libgles2 libspatialindex-c6 && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY worker/*.py .
