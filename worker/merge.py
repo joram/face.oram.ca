@@ -182,15 +182,31 @@ def merge_meshes(meshes, res=320, smooth=0.8, clamp=4.0, level=-0.75, min_iou=0.
                  ref=None, weights=None, scale_range=(0.2, 5.0), report=lambda f, m: None):
     """meshes: list of trimesh models; weights: how much each counts in the fusion (default 1).
     `ref`: an extra cleaner model used only to align on, to size the grid and to judge the others against (it is not fused);
-    without it the first mesh is the reference and is fused too.  returns (mesh, info)"""
+    without it the reference is the heaviest model (ties: the one with the most typical volume), so the order of `meshes`
+    does not matter.  returns (mesh, info)
+
+    smooth, clamp, open_r and the cross-trim margin are given in voxels of a 320-voxel grid, i.e. as fractions of the head
+    box, and are rescaled to `res`, so a different resolution changes the sampling, not how much gets smoothed or trimmed.
+    (`level` is a property of the voxel lattice, not a length, and stays in voxels.)"""
     extra = ref is not None
     w_in = list(weights) if weights is not None else [1.0] * len(meshes)
+    q = res / 320.0
+    smooth, clamp, open_r, margin = smooth * q, clamp * q, open_r * q, max(1, round(4 * q))
+    if not extra and len(meshes) > 1:
+        vol = np.array([abs(float(m.volume)) if m.is_watertight else float(m.convex_hull.volume) * 0.8 for m in meshes])
+        typical = np.abs(vol - np.median(vol))
+        first = min(range(len(meshes)), key=lambda i: (-w_in[i], typical[i], i))
+        order = [first] + [i for i in range(len(meshes)) if i != first]
+        meshes, w_in = [meshes[i] for i in order], [w_in[i] for i in order]
+        back = order
+    else:
+        back = list(range(len(meshes)))
     if extra:
         meshes, w_in = [ref] + list(meshes), [0.0] + w_in
     n = len(meshes)
     if n < 2:
         raise ValueError("need at least 2 models to merge")
-    info = {"members": n - extra, "res": res, "trim": [], "align": []}
+    info = {"members": n - extra, "res": res, "trim": [], "align": [], "order": back}
 
     # phase 1a: mesh-level repair + fragments
     prepared = []
@@ -227,7 +243,7 @@ def merge_meshes(meshes, res=320, smooth=0.8, clamp=4.0, level=-0.75, min_iou=0.
     iou = [None if sv is None else float((sv & ref_in & head).sum() / max(1, ((sv | ref_in) & head).sum())) for sv in solids]
     keep = [i for i, v in enumerate(iou) if i == 0 or (v is not None and v >= min_iou)]
     info["iou_vs_reference"] = [None if v is None else round(v, 3) for v in iou]
-    info["dropped"] = [i - extra for i in range(n) if i not in keep]       # indices into the models passed in
+    info["dropped"] = [back[i - extra] if not extra else i - 1 for i in range(n) if i not in keep]   # indices into the models passed in
     if len(keep) < (3 if extra else 2):
         raise ValueError("the models do not describe the same head (overlap with the reference: "
                          + ", ".join("different framing" if v is None else f"{v:.0%}" for v in iou[1:]) + f"; need {min_iou:.0%})")
@@ -237,7 +253,7 @@ def merge_meshes(meshes, res=320, smooth=0.8, clamp=4.0, level=-0.75, min_iou=0.
     # phase 3b: cut away what no other model supports
     if trim:
         report(0.70, "Cross-checking models for artifacts")
-        solids, st = cross_trim(solids)
+        solids, st = cross_trim(solids, margin=margin)
         for t, sv in zip(info["trim"], st):
             t.update(sv)
 
