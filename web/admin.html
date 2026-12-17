@@ -32,9 +32,9 @@ progress{width:160px;height:8px}
 <div id="app" class="hide">
   <div class="row"><h1 style="margin:0;flex:1">Face → 3D admin</h1><a href="/">capture page</a><button class="alt" id="out">Log out</button></div>
   <div class="muted" id="msg"></div>
-  <div id="mbar" class="hide"><span id="mcount"></span><input id="mlabel" placeholder="Label (optional)"><select id="mres"><option value="256">res 256</option><option value="320">res 320 (slower)</option></select><button id="mgo">Merge scans</button><button class="alt" id="mclear">Clear</button></div>
+  <div id="mbar" class="hide"><span id="mcount"></span><input id="mlabel" placeholder="Label (optional)"><select id="mres"><option value="320" selected>res 320 (default)</option><option value="256">res 256 (faster)</option></select><button id="mgo">Merge scans</button><button class="alt" id="mclear">Clear</button></div>
 
-  <h2>Merges <span class="muted" style="font-weight:400">· fuse finished scans into one more accurate model — tick scans below (expand a session’s jobs)</span></h2>
+  <h2>Merges <span class="muted" style="font-weight:400">· fuse finished scans into one more accurate model — tick scans below (expand a session’s scans, or use a group’s “select” button)</span></h2>
   <div id="merges"></div>
 
   <h2>Groups</h2>
@@ -68,7 +68,7 @@ $("out").onclick=async()=>{await post("/api/admin/logout");showLogin()};
 async function start(){try{await api("/api/admin/me")}catch{return}
   $("login").classList.add("hide");$("app").classList.remove("hide");await load();clearInterval(timer);timer=setInterval(()=>load(true),5000)}
 
-let lastJson="", resBy={};     // resBy: resolution chosen per group, kept across re-renders
+let lastJson="";
 async function load(quiet){try{
   const nd=await api("/api/admin/overview"), js=JSON.stringify(nd);
   if(quiet){                                       // background poll: don't touch the page while a control is being used, or when nothing changed
@@ -84,6 +84,7 @@ const full=j=>["center","turn_left","turn_right"].every(n=>j.photos.includes(n))
 const wasCancelled=j=>j.status==="failed"&&j.error==="Cancelled by admin";
 const restartLink=j=>j.status==="failed"?`<a href="#" class="restart" data-j="${j.id}">${wasCancelled(j)?"restart":"retry"}</a> `:"";
 const canMerge=j=>j.status==="done"&&j.files.includes("glb");
+const mergeable=sessions=>sessions.flatMap(s=>s.jobs.filter(canMerge).map(j=>j.id));
 const jobRow=j=>`<div class="job">${canMerge(j)?`<label class="mpick" title="Select for merging (first selected = reference)"><input type="checkbox" class="selj" data-j="${j.id}" ${selJobs.includes(j.id)?"checked":""}>${selJobs.includes(j.id)?`<b>${selJobs.indexOf(j.id)+1}</b>`:""}</label>`:""}<img loading="lazy" src="${j.photos.includes("center")?`/api/admin/jobs/${j.id}/photos/center`:""}" alt="">
   <div><span class="pill ${j.status}">${j.status}</span><span class="muted">${new Date(j.created_at).toLocaleString()}</span>
   <div class="muted">${j.photos.length} photo${j.photos.length==1?"":"s"}${full(j)?"":" · incomplete"}${j.params&&j.params.ensemble?` · ${j.params.ensemble>1?j.params.ensemble+"-run blend":"single run"}, res ${j.params.resolution}`:""}${j.status==="failed"&&j.error?` · ${esc(j.error)}`:""}</div>
@@ -108,6 +109,7 @@ function render(){
     <span class="muted">${new Date(m.created_at).toLocaleString()} · ${(m.params.sources||[]).length} scans · res ${m.params.resolution}</span>
     ${m.status==="running"||m.status==="queued"?`<progress max="1" value="${m.progress}"></progress><span class="muted">${esc(m.message)}</span><button class="bad cancel" data-j="${m.id}">Cancel</button>`:""}
     ${m.status==="failed"?`<span class="muted">${esc(m.error||m.message)}</span> ${restartLink(m)}`:""}
+    ${m.status==="done"&&m.info?`<span class="muted" title="${esc(JSON.stringify(m.info.scores))}">used ${m.info.models_used} of ${m.info.models} models from ${m.info.scans_used.length} of ${m.info.scans} scans · overlap with photos ${(m.info.scores.merged*100).toFixed(1)}% vs best input ${(Math.max(...Object.entries(m.info.scores).filter(([k])=>k!=="merged").map(([,v])=>v))*100).toFixed(1)}%</span>${m.info.worse_than_best_input?` <b style="color:#e08a8a">⚠ worse than its best input</b>`:""}`:""}
     ${m.status==="done"?`<a href="/view?job=${m.id}&t=${m.token}" target="_blank">view</a> ${m.files.map(f=>`<a href="/api/jobs/${m.id}/files/${f}?t=${m.token}">.${f}</a>`).join(" ")}`:""}
     ${m.status==="running"||m.status==="queued"?"":`<a href="#" class="deljob" data-j="${m.id}" style="color:#e08a8a">delete</a>`}</div>`).join("")||`<div class="muted">No merges yet.</div>`;
   for(const d of $("sessions").querySelectorAll("details.jobs"))d.ontoggle=()=>{d.open?openS.add(d.dataset.s):openS.delete(d.dataset.s)};
@@ -121,24 +123,16 @@ function render(){
     const mem=data.sessions.filter(s=>s.group_id===g.id), ready=mem.filter(best).length;
     return `<div class="group" data-g="${g.id}"><h3>${esc(g.name)} <span class="muted">· ${mem.length} session${mem.length==1?"":"s"}, ${ready} with a complete capture</span></h3>
       <div class="mem">${mem.map(s=>`<span>${esc(s.email||s.id.slice(0,6))}${best(s)?"":" ⚠"}</span>`).join("")||'<span class="muted">empty</span>'}</div>
-      <div class="row"><select class="res">${[[320,"320 (default)"],[256,"256 (faster)"],[384,"384 (larger, slower)"]].map(([v,t])=>`<option value="${v}" ${(resBy[g.id]||320)==v?"selected":""}>${t}</option>`).join("")}</select>
-        <button class="agg" ${ready<2?"disabled title='needs 2+ sessions with complete captures'":""}>Build aggregate</button>
-        <button class="alt ren">Rename</button><button class="bad del">Delete group</button></div>
-      ${g.aggregates.map(a=>`<div class="row"><span class="pill ${a.status}">${wasCancelled(a)?"cancelled":a.status}</span>
-        <span class="muted">${new Date(a.created_at).toLocaleString()} · ${(a.params.sources||[]).length} captures${a.params.skipped&&a.params.skipped.length?` (${a.params.skipped.length} session(s) had none)`:""}</span>
-        ${a.status==="running"||a.status==="queued"?`<progress max="1" value="${a.progress}"></progress><span class="muted">${esc(a.message)}</span><button class="bad cancel" data-j="${a.id}">Cancel</button>`:""}
-        ${a.status==="failed"?`<span class="muted">${esc(a.error||a.message)}</span> ${restartLink(a)}`:""}
-        ${a.status==="done"?`<a href="/view?job=${a.id}&t=${a.token}" target="_blank">view</a> ${a.files.map(f=>`<a href="/api/jobs/${a.id}/files/${f}?t=${a.token}">.${f}</a>`).join(" ")}`:""}
-        ${a.status==="running"||a.status==="queued"?"":`<a href="#" class="deljob" data-j="${a.id}" style="color:#e08a8a">delete</a>`}</div>`).join("")}</div>`}).join("")||`<div class="muted">No groups yet — select sessions below and click “Group selected…”.</div>`;
+      <div class="row"><button class="selg" ${mergeable(mem).length<2?"disabled title='needs 2+ finished scans'":""}>Select its ${mergeable(mem).length} finished scans for merge</button>
+        <button class="alt ren">Rename</button><button class="bad del">Delete group</button></div></div>`}).join("")||`<div class="muted">No groups yet — select sessions below and click “Group selected…”.</div>`;
   for(const b of document.querySelectorAll(".restart"))b.onclick=async e=>{e.preventDefault();try{await post(`/api/admin/jobs/${b.dataset.j}/restart`);say("Restarted — back in the queue.");load()}catch(err){say(err.message)}};
   for(const b of document.querySelectorAll(".deljob"))b.onclick=async e=>{e.preventDefault();if(!confirm("Permanently delete this scan, including its photos and results?"))return;
-    try{const r=await post("/api/admin/jobs/delete",{jobs:[b.dataset.j]});say(r.deleted?"Deleted.":"Not deleted: still in progress or needed by a running aggregate.");load()}catch(err){say(err.message)}};
+    try{const r=await post("/api/admin/jobs/delete",{jobs:[b.dataset.j]});say(r.deleted?"Deleted.":"Not deleted: still in progress or needed by a running merge.");load()}catch(err){say(err.message)}};
   for(const b of document.querySelectorAll(".cancel"))b.onclick=async()=>{if(!confirm("Cancel this job?"))return;try{await post(`/api/admin/jobs/${b.dataset.j}/cancel`);say("Cancelled.");load()}catch(e){say(e.message)}};
   for(const el of $("groups").querySelectorAll(".group")){const id=el.dataset.g, g=data.groups.find(x=>x.id===id);
-    el.querySelector(".res").onchange=e=>{resBy[id]=+e.target.value};
-    el.querySelector(".agg").onclick=async()=>{try{const r=await post(`/api/admin/groups/${id}/aggregate`,{resolution:+el.querySelector(".res").value});say(`Aggregate queued from ${r.sources} captures${r.skipped.length?`; skipped: ${r.skipped.join(", ")}`:""}.`);load()}catch(e){say(e.message)}};
+    el.querySelector(".selg").onclick=()=>{const ids=mergeable(data.sessions.filter(s=>s.group_id===id));selJobs=[...selJobs,...ids.filter(x=>!selJobs.includes(x))];render();say(`${ids.length} scans from “${g.name}” selected — review them in the bar at the bottom, then Merge.`)};
     el.querySelector(".ren").onclick=async()=>{const n=prompt("Group name",g.name);if(n){await api(`/api/admin/groups/${id}`,{method:"PUT",body:JSON.stringify({name:n})});load()}};
-    el.querySelector(".del").onclick=async()=>{if(confirm(`Delete group “${g.name}”? Sessions are kept; its aggregate jobs stay in the database.`)){await api(`/api/admin/groups/${id}`,{method:"DELETE"});load()}}}
+    el.querySelector(".del").onclick=async()=>{if(confirm(`Delete group “${g.name}”? Sessions are kept.`)){await api(`/api/admin/groups/${id}`,{method:"DELETE"});load()}}}
 }
 $("ungr").onchange=render;
 $("mclear").onclick=()=>{selJobs=[];render()};

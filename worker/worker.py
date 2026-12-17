@@ -98,9 +98,9 @@ class Engine:
             MODEL, subfolder=SUBFOLDER, variant="fp16", use_safetensors=True, device="cuda")
         self.pipe.enable_flashvdm()
 
-    def ensemble(self, views, n, steps, res, report):
+    def ensemble(self, views, n, steps, res, report, members_out=None):
         from ensemble import ensemble_mesh
-        return ensemble_mesh(self.pipe, views, n, steps, res, report)
+        return ensemble_mesh(self.pipe, views, n, steps, res, report, members_out=members_out)
 
     def photo_views(self, files, rgba, meta):
         import numpy as np
@@ -144,39 +144,8 @@ class Engine:
         import trimesh
         return trimesh.Trimesh(tm.vertices, tm.faces, vertex_colors=(lin * 255).round().astype(np.uint8), process=False), info
 
-    def run_aggregate(self, job, tmp: Path):
-        """fuse the capture sets of several sessions: every set drives its own ensemble members (round robin);
-        the first set is the alignment reference and supplies the texture and the FLAME eye landmarks"""
-        from PIL import Image
-        from texture import DEFAULT_YAW
-        jid, params = job["id"], job["params"]
-        sets, prim_files, prim_rgba = [], {}, {}
-        srcs = job["sources"]
-        for k, src in enumerate(srcs):
-            d = tmp / f"s{k}"; d.mkdir()
-            views = {}
-            for name in [n for n in src["photos"] if n in VIEW_OF or (k == 0 and n in DEFAULT_YAW)]:
-                report(jid, 0.03 + 0.15 * k / len(srcs), f"Downloading set {k + 1}/{len(srcs)}: {name}")
-                f = d / f"{name}.png"
-                f.write_bytes(api("GET", f"/api/worker/jobs/{jid}/photos/{name}", params={"worker_id": WORKER_ID, "src": src["id"]}).content)
-                if k == 0:
-                    prim_files[name] = f
-                if name in VIEW_OF:
-                    rgba = self.rembg(Image.open(f).convert("RGB"))
-                    views[VIEW_OF[name]] = rgba
-                    if k == 0:
-                        prim_rgba[name] = rgba
-            if len(views) < 3:
-                raise RuntimeError(f"set {k + 1} is incomplete")
-            sets.append(views)
-        n_ens = len(sets) if len(sets) >= 5 else max(5, 2 * len(sets))      # one model per job
-        res, steps = int(params.get("resolution", 320)), int(params.get("steps", 5))
-        mesh, info = self.ensemble(sets, n_ens, steps, res, lambda f, m: report(jid, 0.2 + 0.63 * f, m))
-        print(f"[{jid[:8]}] aggregate ensemble {info}", flush=True)
-        return self.finish_scan(jid, mesh, prim_files, prim_rgba, srcs[0].get("meta") or {}, tmp)
-
     def finish_scan(self, jid, mesh, files, rgba, meta0, tmp):
-        """eyes prior + texture from the reference photos + exports (shared by aggregate and merge jobs)"""
+        """eyes prior + texture from the reference photos + exports (used by merge jobs)"""
         try:
             report(jid, 0.84, "Shaping eyes")
             mesh, finfo = self.flame_eyes(mesh, files, rgba, meta0, lambda m: None)
@@ -197,31 +166,79 @@ class Engine:
         self.torch.cuda.empty_cache()
         return out
 
+    def silhouette_score(self, mesh, views):
+        """mean silhouette overlap of `mesh` with the photos (the views the shape model never saw, when there are any)"""
+        import numpy as np
+        from texture import fit_silhouette
+        V = np.asarray(mesh.vertices)
+        ymin, ymax = V[:, 1].min(), V[:, 1].max()
+        ious = {}
+        for v in views:
+            v.p, iou = fit_silhouette(v, V[::5], ymin, ymax)
+            ious[v.name] = float(iou)
+        held = [i for n, i in ious.items() if n not in ("center", "turn_left", "turn_right")]
+        return float(np.mean(held or list(ious.values())))
+
     def run_merge(self, job, tmp: Path):
-        """fuse the finished models of the listed scans (CPU geometry, see merge.py); the first scan is the reference:
-        its photos supply the texture and the eye landmarks"""
+        """pool every individual model of every selected scan (the runs a scan's ensemble was fused from; a scan that kept
+        none contributes its final model), see merge.py.  The best scan (an ensemble, then the highest resolution) supplies
+        the reference model, the texture photos and the eye landmarks.  The result is scored against its inputs."""
         import trimesh
-        from merge import merge_meshes
+        from merge import load_members, merge_meshes
         from texture import DEFAULT_YAW
         jid, params = job["id"], job["params"]
-        srcs, meshes, files = job["sources"], [], {}
+        srcs = job["sources"]
+
+        def quality(k):
+            p = srcs[k].get("params") or {}
+            return (p.get("ensemble", 1) >= 3, p.get("resolution", 256), -k)
+        ref_k = max(range(len(srcs)), key=quality)
+        models, weights, owner, finals = [], [], [], {}
         for k, src in enumerate(srcs):
-            report(jid, 0.02 + 0.12 * k / len(srcs), f"Downloading model {k + 1}/{len(srcs)}")
-            f = tmp / f"m{k}.glb"
-            f.write_bytes(api("GET", f"/api/worker/jobs/{jid}/results/glb", params={"worker_id": WORKER_ID, "src": src["id"]}).content)
-            meshes.append(trimesh.load(str(f), force="mesh"))
-        for name in [n for n in srcs[0]["photos"] if n in DEFAULT_YAW]:
+            report(jid, 0.02 + 0.12 * k / len(srcs), f"Downloading models {k + 1}/{len(srcs)}")
+            p = src.get("params") or {}
+            got = []
+            if src.get("members"):
+                f = tmp / f"m{k}.npz"
+                f.write_bytes(api("GET", f"/api/worker/jobs/{jid}/results/members", params={"worker_id": WORKER_ID, "src": src["id"]}).content)
+                got = load_members(f)
+                w = [1.0] * len(got)
+            if k == ref_k or not got:
+                f = tmp / f"m{k}.glb"
+                f.write_bytes(api("GET", f"/api/worker/jobs/{jid}/results/glb", params={"worker_id": WORKER_ID, "src": src["id"]}).content)
+                finals[k] = trimesh.load(str(f), force="mesh")
+                if not got:                       # no member models kept: the final model stands in (an ensemble's counts for several runs)
+                    got, w = [finals[k]], [2.5 if p.get("ensemble", 1) >= 3 else 0.6]
+            models += got; weights += w; owner += [k] * len(got)
+        ref_src = srcs[ref_k]
+        files = {}
+        for name in [n for n in ref_src["photos"] if n in DEFAULT_YAW]:
             f = tmp / f"{name}.png"
-            f.write_bytes(api("GET", f"/api/worker/jobs/{jid}/photos/{name}", params={"worker_id": WORKER_ID, "src": srcs[0]["id"]}).content)
+            f.write_bytes(api("GET", f"/api/worker/jobs/{jid}/photos/{name}", params={"worker_id": WORKER_ID, "src": ref_src["id"]}).content)
             files[name] = f
-        mesh, info = merge_meshes(meshes, res=int(params.get("resolution", 256)), report=lambda f, m: report(jid, 0.15 + 0.68 * f, m))
-        print(f"[{jid[:8]}] merge {info}", flush=True)
-        return self.finish_scan(jid, mesh, files, {}, srcs[0].get("meta") or {}, tmp)
+        print(f"[{jid[:8]}] merging {len(models)} models from {len(srcs)} scans (reference = scan {ref_k + 1}): "
+              f"{[owner.count(k) for k in range(len(srcs))]}", flush=True)
+        mesh, info = merge_meshes(models, ref=finals[ref_k], weights=weights, res=int(params.get("resolution", 320)),
+                                  report=lambda f, m: report(jid, 0.15 + 0.6 * f, m))
+        used = sorted({owner[i] for i in range(len(models)) if i not in info["dropped"]})
+        # self-check: silhouette overlap with the reference scan's photos, merged vs the inputs
+        report(jid, 0.76, "Scoring the merge against its inputs")
+        views = self.photo_views(files, {}, ref_src.get("meta") or {})
+        scores = {"merged": self.silhouette_score(mesh, views)}
+        for k, fm in finals.items():
+            scores[f"scan {k + 1}"] = self.silhouette_score(fm, views)
+        best = max(v for kk, v in scores.items() if kk != "merged")
+        self.last_info = {"scans": len(srcs), "models": len(models), "models_used": len(models) - len(info["dropped"]),
+                          "scans_used": [k + 1 for k in used], "reference_scan": ref_k + 1,
+                          "scores": {kk: round(v, 4) for kk, v in scores.items()}, "worse_than_best_input": bool(scores["merged"] < best - 0.005),
+                          "align_scales": [a["scale"] for a in info["align"]], "dropped_models": info["dropped"]}
+        print(f"[{jid[:8]}] merge {self.last_info}", flush=True)
+        return self.finish_scan(jid, mesh, files, {}, ref_src.get("meta") or {}, tmp)
 
     def run(self, job, tmp: Path):
         from PIL import Image
         if job.get("sources"):
-            return self.run_merge(job, tmp) if job["params"].get("merge") else self.run_aggregate(job, tmp)
+            return self.run_merge(job, tmp)
         jid, params = job["id"], job["params"]
         views, rgba, files = {}, {}, {}
         want_tex = bool(params.get("texture", True))
@@ -240,10 +257,12 @@ class Engine:
         steps = int(params.get("steps", 5))
 
         n_ens = int(params.get("ensemble", 1))
+        members = []
         res = int(params.get("resolution", 320))
         if n_ens >= 3:
+            members = []
             mesh, info = self.ensemble(image if isinstance(image, dict) else {"front": image}, n_ens, steps, res,
-                                       lambda f, m: report(jid, 0.2 + 0.63 * f, m))
+                                       lambda f, m: report(jid, 0.2 + 0.63 * f, m), members_out=members)
             print(f"[{jid[:8]}] ensemble {info}", flush=True)
         else:
             def cb(i, t, outputs):
@@ -272,12 +291,17 @@ class Engine:
         (colored[0] if colored else mesh).export(str(out["glb"]), include_normals=True)
         mesh.export(str(out["obj"]))
         write_stl(mesh, out["stl"])
+        if members:
+            from merge import save_members
+            save_members(members, tmp / "members.npz")
+            out["members"] = tmp / "members.npz"
         self.torch.cuda.empty_cache()
         return out
 
 
 def process(engine, job):
     jid = job["id"]
+    engine.last_info = None
     with tempfile.TemporaryDirectory() as td:
         out = engine.run(job, Path(td))
         for i, (name, path) in enumerate(out.items()):
@@ -288,7 +312,7 @@ def process(engine, job):
         report(jid, 0.96, "Emailing" if job.get("email") else "Finishing")
         emailed, email_err = send_email(job, out["stl"])
     api("POST", f"/api/worker/jobs/{jid}/finish",
-        json={"worker_id": WORKER_ID, "ok": True, "emailed": emailed, "email_error": email_err})
+        json={"worker_id": WORKER_ID, "ok": True, "emailed": emailed, "email_error": email_err, "info": getattr(engine, "last_info", None)})
     print(f"[{jid[:8]}] done; emailed={emailed} {email_err or ''}", flush=True)
 
 

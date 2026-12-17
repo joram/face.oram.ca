@@ -54,3 +54,9 @@ create table if not exists group_members (
 alter table jobs alter column session_id drop not null;                     -- aggregate jobs belong to a group, not a session
 alter table jobs add column if not exists group_id uuid;
 alter table jobs add column if not exists kind text not null default 'single';
+
+-- a scan's per-run models (kept for merge jobs) live in job_files with kind 'members'
+alter table job_files drop constraint if exists job_files_kind_check;
+alter table job_files add constraint job_files_kind_check check (kind in ('photo','result','members'));
+
+alter table jobs add column if not exists info jsonb;     -- merge self-check written by the worker when it finishes

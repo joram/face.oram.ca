@@ -34,16 +34,14 @@ def resample(grid, s, R, t, res):
                                            padding_mode="border", align_corners=True)[0, 0]
 
 
-def ensemble_mesh(pipe, views, n, steps, res, report=lambda frac, msg: None, smooth=0.6, clamp=4.0, seed0=1):
+def ensemble_mesh(pipe, views, n, steps, res, report=lambda frac, msg: None, smooth=0.6, clamp=4.0, seed0=1, members_out=None):
     """returns (mesh, info). `report(frac, msg)` gets progress in [0, 1] of this stage.
-    `views` is one capture set ({front,left,right}) or a list of sets (aggregate): member i uses set i % len(sets),
-    and the first set is the alignment reference."""
+    `views` is the capture set ({front,left,right}); the first run is the alignment reference."""
     vae = pipe.vae
-    sets = views if isinstance(views, list) else [views]
 
-    def decode(seed, i):
+    def decode(seed):
         with torch.inference_mode():
-            lat = pipe(image=sets[i % len(sets)], num_inference_steps=steps, octree_resolution=res, num_chunks=20000,
+            lat = pipe(image=views, num_inference_steps=steps, octree_resolution=res, num_chunks=20000,
                        generator=torch.manual_seed(seed), output_type="latent", enable_pbar=False)
             lat = vae(1.0 / vae.scale_factor * lat)
             return vae.volume_decoder(lat, vae.geo_decoder, bounds=BOX, num_chunks=20000,
@@ -56,7 +54,7 @@ def ensemble_mesh(pipe, views, n, steps, res, report=lambda frac, msg: None, smo
     grids = []
     for i in range(n):
         report(0.8 * i / n, f"Ensemble member {i + 1}/{n}")
-        grids.append(fill_band(decode(seed0 + i, i)).cpu())      # RAM, not VRAM: aggregates can have 40 members
+        grids.append(fill_band(decode(seed0 + i)).cpu())      # RAM, not VRAM: keeps VRAM flat however many runs there are
     models = (pipe.model, pipe.conditioner, vae.geo_decoder)
     try:
         for m in models:                                    # free VRAM for alignment + fusion
@@ -65,8 +63,10 @@ def ensemble_mesh(pipe, views, n, steps, res, report=lambda frac, msg: None, smo
 
         report(0.82, "Aligning members on the face")
         meshes = [mesh_of(g.cuda()) for g in grids]
+        if members_out is not None:                          # each run's own model, kept so a later merge can pool them
+            members_out.extend(meshes)
         ref = face_points(meshes[0]); tree = cKDTree(ref)
-        info = {"members": n, "sets": len(sets), "align": []}
+        info = {"members": n, "align": []}
         out = [grids[0]]                                    # all on CPU
         for i in range(1, n):
             f = face_points(meshes[i])

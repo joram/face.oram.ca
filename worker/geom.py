@@ -34,11 +34,22 @@ def umeyama(src, dst):
     return s, R, mu_d - s * R @ mu_s
 
 
-def trimmed_icp(src, dst_tree, dst, iters=40, keep=0.75):
-    s, R, t = 1.0, np.eye(3), np.zeros(3)
+def trimmed_icp(src, dst_tree, dst, iters=40, keep=0.75, init=None):
+    s, R, t = init if init is not None else (1.0, np.eye(3), np.zeros(3))
     for _ in range(iters):
         d, j = dst_tree.query(s * src @ R.T + t)
         k = d <= np.quantile(d, keep)
         s, R, t = umeyama(src[k], dst[j[k]])
     d, _ = dst_tree.query(s * src @ R.T + t)
     return s, R, t, float(np.median(d))
+
+
+def align_multistart(src, dst_tree, dst):
+    """trimmed ICP from several starting scales (identity, and one that matches the point clouds' size and centre) so models
+    framed at very different scales still find each other; returns the best (s, R, t, median residual)"""
+    ms, md = src.mean(0), dst.mean(0)
+    rs = float(np.sqrt(((src - ms) ** 2).sum(1).mean())); rd = float(np.sqrt(((dst - md) ** 2).sum(1).mean()))
+    s0 = rd / max(rs, 1e-9)
+    starts = [None, (s0, np.eye(3), md - s0 * ms)]
+    runs = [trimmed_icp(src, dst_tree, dst, init=i) for i in starts]
+    return min(runs, key=lambda r: r[3])
