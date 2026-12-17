@@ -15,6 +15,8 @@ a{color:#8ab4ff}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;marg
 .card{background:#1a1a1a;border:1px solid #2a2a2a;border-radius:10px;padding:10px;display:flex;gap:10px;position:relative}
 .card.sel{border-color:#2d6cdf;background:#1b2436}
 .card img{width:72px;height:72px;object-fit:cover;border-radius:6px;background:#000;flex:none}
+.card{flex-wrap:wrap}details.jobs{flex-basis:100%;margin-top:2px}summary{cursor:pointer;color:#8ab4ff;font-size:13px}
+.job{display:flex;gap:8px;padding:6px 0;border-top:1px solid #262626;margin-top:6px}.job img{width:48px;height:48px}.job a{margin-right:6px;font-size:13px}
 .card .t{min-width:0;flex:1;overflow-wrap:anywhere}.card input[type=checkbox]{position:absolute;right:10px;top:10px;width:20px;height:20px;min-height:0}
 .pill{display:inline-block;font-size:11px;border-radius:9px;padding:1px 7px;background:#333;color:#ccc;margin-right:4px}
 .pill.done{background:#1f5a38}.pill.running,.pill.queued{background:#6b5a1a}.pill.failed{background:#7a2b2b}
@@ -49,7 +51,7 @@ const api=async(u,o={})=>{const r=await fetch(u,{credentials:"same-origin",...o,
   if(r.status===401&&!u.includes("login")){showLogin();throw new Error("login required")}
   if(!r.ok){let t=await r.text();try{t=JSON.parse(t).detail||t}catch{}throw new Error(t)}return r.json()};
 const post=(u,b)=>api(u,{method:"POST",body:JSON.stringify(b||{})});
-let data={sessions:[],groups:[]}, sel=new Set(), timer=null;
+let data={sessions:[],groups:[]}, sel=new Set(), openS=new Set(), timer=null;
 
 function showLogin(){$("app").classList.add("hide");$("login").classList.remove("hide");clearInterval(timer);$("pw").focus()}
 async function login(){try{await post("/api/admin/login",{password:$("pw").value});$("pw").value="";start()}catch(e){$("lmsg").textContent=e.message}}
@@ -64,17 +66,24 @@ async function load(quiet){try{data=await api("/api/admin/overview");render()}ca
 const best=s=>s.jobs.find(j=>["center","turn_left","turn_right"].every(n=>j.photos.includes(n)));
 const gname=id=>(data.groups.find(g=>g.id===id)||{}).name;
 
+const full=j=>["center","turn_left","turn_right"].every(n=>j.photos.includes(n));
+const jobRow=j=>`<div class="job"><img loading="lazy" src="${j.photos.includes("center")?`/api/admin/jobs/${j.id}/photos/center`:""}" alt="">
+  <div><span class="pill ${j.status}">${j.status}</span><span class="muted">${new Date(j.created_at).toLocaleString()}</span>
+  <div class="muted">${j.photos.length} photo${j.photos.length==1?"":"s"}${full(j)?"":" · incomplete"}${j.params&&j.params.ensemble?` · ${j.params.ensemble>1?j.params.ensemble+"-run blend":"single run"}, res ${j.params.resolution}`:""}${j.status==="failed"&&j.error?` · ${esc(j.error)}`:""}</div>
+  ${j.status==="done"?`<a href="/?job=${j.id}&t=${j.token}" target="_blank">view</a> ${j.files.map(f=>`<a href="/api/jobs/${j.id}/files/${f}?t=${j.token}">.${f}</a>`).join(" ")}`:""}</div></div>`;
 function render(){
   // sessions
   const only=$("ungr").checked;
   $("sessions").innerHTML=data.sessions.filter(s=>!only||!s.group_id).map(s=>{
     const b=best(s), st=s.jobs[0];
-    return `<label class="card ${sel.has(s.id)?"sel":""}" data-id="${s.id}">
+    return `<div class="card ${sel.has(s.id)?"sel":""}" data-id="${s.id}">
       ${b?`<img loading="lazy" src="/api/admin/jobs/${b.id}/photos/center">`:`<img alt="">`}
       <div class="t"><b>${esc(s.email||"(no email)")}</b><div class="muted">${new Date(s.created_at).toLocaleString()}</div>
       <div>${s.group_id?`<span class="pill">${esc(gname(s.group_id))}</span>`:""}<span class="pill">${s.jobs.length} job${s.jobs.length==1?"":"s"}</span>${st?`<span class="pill ${st.status}">${st.status}</span>`:""}${b?"":`<span class="pill">no complete capture</span>`}</div>
       ${st&&st.status==="done"?`<a href="/?job=${st.id}&t=${st.token}" target="_blank">result</a>`:""}</div>
-      <input type="checkbox" ${sel.has(s.id)?"checked":""}></label>`}).join("")||`<div class="muted">No sessions.</div>`;
+      <input type="checkbox" ${sel.has(s.id)?"checked":""}>
+      ${s.jobs.length?`<details class="jobs" data-s="${s.id}" ${openS.has(s.id)?"open":""}><summary>${s.jobs.length} job${s.jobs.length==1?"":"s"}</summary>${s.jobs.map(jobRow).join("")}</details>`:""}</div>`}).join("")||`<div class="muted">No sessions.</div>`;
+  for(const d of $("sessions").querySelectorAll("details.jobs"))d.ontoggle=()=>{d.open?openS.add(d.dataset.s):openS.delete(d.dataset.s)};
   for(const c of $("sessions").querySelectorAll(".card"))c.querySelector("input").onchange=e=>{e.target.checked?sel.add(c.dataset.id):sel.delete(c.dataset.id);render()};
   // toolbar
   $("selc").textContent=sel.size?`${sel.size} selected`:"";
