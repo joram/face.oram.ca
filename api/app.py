@@ -214,7 +214,7 @@ async def put_photo(name: str, request: Request, job=Depends(own_job), x_capture
 class SubmitIn(BaseModel):
     steps: int = 5
     resolution: int = 320
-    ensemble: int = 1      # >= 3: run the model that many times, align on the face and fuse
+    ensemble: int = 5      # >= 3: run the model that many times, align on the face and fuse
     texture: bool = True   # colour the mesh from the capture photos (GLB)
 
 
