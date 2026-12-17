@@ -1,5 +1,6 @@
 """Face -> 3D API. Collects photos into jobs (Postgres-backed); a separate GPU worker consumes them."""
 import hashlib, hmac, io, json, os, re, secrets, time
+from itertools import zip_longest
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -25,6 +26,7 @@ REQUIRED = ("center", "turn_left", "turn_right")          # needed to submit
 YAWS = ("yaw_p20", "yaw_p40", "yaw_n20", "yaw_n40")        # intermediate head turns (+ = person's left), used for texturing
 PHOTOS = REQUIRED + YAWS + ("up", "down")                   # extras are stored for later use
 RESULTS = ("stl", "glb", "obj")
+MAX_AGG_SETS = 14                                          # capture sets fused in one aggregate
 MAX_UPLOAD = 12 * 1024 * 1024
 STALE_SECONDS = 120
 MAX_ATTEMPTS = 3
@@ -529,23 +531,25 @@ class AggIn(BaseModel):
 
 @app.post("/api/admin/groups/{gid}/aggregate", dependencies=[Depends(require_admin)])
 def admin_aggregate(gid: str, body: AggIn):
-    """one job that fuses the group's capture sets: each member session contributes its most recent complete capture
-    (centre + both turns); the worker runs the shape model on every set and fuses the runs like the single-capture ensemble"""
+    """one job that fuses the group's capture sets: every complete capture (centre + both turns) of every member session
+    contributes; the worker runs the shape model on every set and fuses the runs like the single-capture ensemble"""
     with pool.connection() as c:
         g = c.execute("select * from groups where id=%s", (gid,)).fetchone()
         if not g:
             raise HTTPException(404, "no such group")
-        sources, skipped = [], []
+        per, skipped = [], []
         for m in c.execute("""select gm.session_id, s.email from group_members gm join sessions s on s.id=gm.session_id
                               where gm.group_id=%s order by gm.added_at""", (gid,)).fetchall():
-            best = None
+            mine = []     # every complete capture of this session, newest first
             for j in c.execute("select id from jobs where session_id=%s and kind='single' order by created_at desc", (m["session_id"],)).fetchall():
                 have = {r["name"] for r in c.execute("select name from job_files where job_id=%s and kind='photo'", (j["id"],)).fetchall()}
                 if all(n in have for n in REQUIRED):
-                    best = j["id"]; break
-            (sources if best else skipped).append({"job": str(best), "email": m["email"]} if best else m["email"] or "(no email)")
+                    mine.append({"job": str(j["id"]), "email": m["email"]})
+            (per.append(mine) if mine else skipped.append(m["email"] or "(no email)"))
+        # interleave the sessions (newest capture of each first) so a cap never drops a whole session
+        sources = [x for row in zip_longest(*per) for x in row if x][:MAX_AGG_SETS]
         if len(sources) < 2:
-            raise HTTPException(422, f"need at least 2 members with a complete capture (have {len(sources)}; skipped {len(skipped)})")
+            raise HTTPException(422, f"need at least 2 complete captures in the group (have {len(sources)}; sessions skipped: {len(skipped)})")
         params = {"steps": max(3, min(body.steps, 50)), "resolution": max(128, min(body.resolution, 384)),
                   "aggregate": True, "group": g["name"], "sources": sources, "skipped": skipped, "texture": True}
         jid = c.execute("select gen_random_uuid() as id").fetchone()["id"]

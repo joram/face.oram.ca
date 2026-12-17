@@ -88,12 +88,12 @@ function render(){
         <button class="agg" ${ready<2?"disabled title='needs 2+ sessions with complete captures'":""}>Build aggregate</button>
         <button class="alt ren">Rename</button><button class="bad del">Delete group</button></div>
       ${g.aggregates.map(a=>`<div class="row"><span class="pill ${a.status}">${a.status}</span>
-        <span class="muted">${new Date(a.created_at).toLocaleString()} · ${(a.params.sources||[]).length} sets${a.params.skipped&&a.params.skipped.length?` (+${a.params.skipped.length} skipped)`:""}</span>
+        <span class="muted">${new Date(a.created_at).toLocaleString()} · ${(a.params.sources||[]).length} captures${a.params.skipped&&a.params.skipped.length?` (${a.params.skipped.length} session(s) had none)`:""}</span>
         ${a.status==="running"||a.status==="queued"?`<progress max="1" value="${a.progress}"></progress><span class="muted">${esc(a.message)}</span>`:""}
         ${a.status==="failed"?`<span class="muted">${esc(a.error||a.message)}</span>`:""}
         ${a.status==="done"?`<a href="/?job=${a.id}&t=${a.token}" target="_blank">view</a> ${a.files.map(f=>`<a href="/api/jobs/${a.id}/files/${f}?t=${a.token}">.${f}</a>`).join(" ")}`:""}</div>`).join("")}</div>`}).join("")||`<div class="muted">No groups yet — select sessions below and click “Group selected…”.</div>`;
   for(const el of $("groups").querySelectorAll(".group")){const id=el.dataset.g, g=data.groups.find(x=>x.id===id);
-    el.querySelector(".agg").onclick=async()=>{try{const r=await post(`/api/admin/groups/${id}/aggregate`,{resolution:+el.querySelector(".res").value});say(`Aggregate queued from ${r.sources} capture sets${r.skipped.length?`; skipped: ${r.skipped.join(", ")}`:""}.`);load()}catch(e){say(e.message)}};
+    el.querySelector(".agg").onclick=async()=>{try{const r=await post(`/api/admin/groups/${id}/aggregate`,{resolution:+el.querySelector(".res").value});say(`Aggregate queued from ${r.sources} captures${r.skipped.length?`; skipped: ${r.skipped.join(", ")}`:""}.`);load()}catch(e){say(e.message)}};
     el.querySelector(".ren").onclick=async()=>{const n=prompt("Group name",g.name);if(n){await api(`/api/admin/groups/${id}`,{method:"PUT",body:JSON.stringify({name:n})});load()}};
     el.querySelector(".del").onclick=async()=>{if(confirm(`Delete group “${g.name}”? Sessions are kept; its aggregate jobs stay in the database.`)){await api(`/api/admin/groups/${id}`,{method:"DELETE"});load()}}}
 }

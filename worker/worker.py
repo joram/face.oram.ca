@@ -169,7 +169,7 @@ class Engine:
             if len(views) < 3:
                 raise RuntimeError(f"set {k + 1} is incomplete")
             sets.append(views)
-        n_ens = min(10, max(5, 2 * len(sets)))
+        n_ens = min(14, max(5, 2 * len(sets)))     # every set drives at least one member
         res, steps = int(params.get("resolution", 320)), int(params.get("steps", 5))
         mesh, info = self.ensemble(sets, n_ens, steps, res, lambda f, m: report(jid, 0.2 + 0.63 * f, m))
         print(f"[{jid[:8]}] aggregate ensemble {info}", flush=True)
