@@ -1,347 +1,57 @@
 <!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#111">
-<title>Face → 3D</title>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#0f1012">
+<title>Scans · Face → 3D</title><link rel="stylesheet" href="/ui.css">
 <style>
-:root{color-scheme:dark}
-body{margin:0;font:15px system-ui,sans-serif;background:#111;color:#eee;display:grid;grid-template-columns:1fr 1fr;height:100vh;height:100dvh}
-section{display:flex;flex-direction:column;padding:16px;gap:12px;min-height:0}
-h1{font-size:16px;margin:0;font-weight:600}
-.stage{flex:1;min-height:0;background:#000;border-radius:10px;position:relative;overflow:hidden}
-video,canvas#snap,img#shot,#viewer canvas{width:100%;height:100%;object-fit:contain;display:block}
-video{transform:scaleX(-1)}
-.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-button{background:#2d6cdf;color:#fff;border:0;border-radius:8px;padding:9px 16px;font:inherit;cursor:pointer}
-button.alt{background:#333}button:disabled{opacity:.4;cursor:default}
-a.btn{color:#8ab4ff}
-label{font-size:13px;color:#aaa}select{background:#222;color:#eee;border:1px solid #444;border-radius:6px;padding:4px}
-#msg{font-size:13px;color:#aaa;min-height:1.2em}
-.hide{display:none!important}
-.strip{display:flex;gap:8px}.strip div{flex:1;min-width:0;aspect-ratio:1;background:#000;border:2px solid #333;border-radius:8px;position:relative;overflow:hidden;cursor:pointer}
-.strip div.on{border-color:#2d6cdf}.strip div.ok{border-color:#2e9d5b}
-.strip img{width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}.strip span{position:absolute;left:4px;bottom:2px;font-size:11px;color:#ccc;text-shadow:0 0 3px #000}
-#overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;padding:18px;pointer-events:none;text-align:center}
-#prompt{font-size:22px;font-weight:600;text-shadow:0 0 8px #000,0 0 3px #000}#count{font-size:72px;font-weight:700;text-shadow:0 0 10px #000;line-height:1}
-#hint{font-size:15px;min-height:1.3em;color:#ffd166;text-shadow:0 0 6px #000;margin-top:4px}
-#gauge{position:relative;width:70%;height:10px;background:#222a;border-radius:5px;margin-top:8px}
-#gauge b{position:absolute;top:0;bottom:0;background:#2e9d5b99;border-radius:5px}#gauge i{position:absolute;top:-3px;width:4px;height:16px;background:#fff;border-radius:2px;transform:translateX(-2px)}
-#flash{position:absolute;inset:0;background:#fff;opacity:0;transition:opacity .35s;pointer-events:none}
-progress{width:100%;height:10px}input[type=email]{background:#222;color:#eee;border:1px solid #444;border-radius:6px;padding:7px;min-width:220px}
-#viewer canvas{touch-action:none;outline:0}
-button,select,input{-webkit-tap-highlight-color:transparent}
-@media(max-width:800px){
- body{display:block;height:auto;min-height:100dvh;font-size:16px;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
- section{padding:12px;gap:10px}
- section+section{border-top:1px solid #222}
- .stage{flex:none;width:100%;aspect-ratio:3/4;max-height:68dvh}
- section:nth-of-type(2) .stage{aspect-ratio:1;max-height:75vw}
- button,select{min-height:44px;font-size:16px}button{padding:10px 18px}
- input[type=email]{flex:1;min-width:0;min-height:44px;font-size:16px}   /* 16px stops iOS zooming on focus */
- .row{gap:10px}
- #start,#go{flex:1 1 auto}
- a.btn{padding:10px 4px;font-size:16px}
- #prompt{font-size:19px}#count{font-size:60px}#hint{font-size:14px}#overlay{padding:12px}
- .strip{gap:5px}.strip div{border-width:2px;border-radius:6px}.strip span{font-size:9px;left:2px}
- #gauge{width:80%}
-}
-@media(max-width:800px) and (orientation:landscape){.stage{aspect-ratio:16/10;max-height:80dvh}}
-</style>
-<script type="importmap">{"imports":{"three":"./vendor/three.module.js"}}</script>
-</head><body>
-<section>
-  <h1>1. Capture <a href="/jobs" style="float:right;font-weight:400;font-size:13px;color:#8ab4ff">My jobs</a></h1>
-  <div class="row"><input id="email" type="email" placeholder="Email me the STL (optional)"><button id="saveEmail" class="alt">Save</button></div>
-  <div class="stage">
-    <video id="cam" autoplay playsinline muted></video>
-    <div id="overlay"><div id="count"></div><div id="prompt"></div><div id="hint"></div><div id="gauge" class="hide"><b id="gz"></b><i id="gm"></i></div></div><div id="flash"></div>
-  </div>
-  <div class="strip" id="strip"></div>
-  <div class="row">
-    <button id="start">Start guided capture</button>
-    <button id="go" class="hide">Make 3D model</button>
-    <label>Quality <select id="quality">
-      <option value="5,256,1">Fast (single run)</option><option value="5,320,5" selected>Better (5-run blend, cleaner)</option>
-    </select></label>
-  </div>
-  <progress id="bar" class="hide" max="1" value="0"></progress>
-  <div id="msg">Starting camera…</div>
-</section>
-<section>
-  <h1>2. 3D model</h1>
-  <div class="stage">
-    <div id="viewer" style="width:100%;height:100%"></div><div id="empty" style="position:absolute;inset:0;display:grid;place-items:center;color:#555">No model yet</div>
-  </div>
-  <div class="row"><label id="colorLbl" class="hide" style="color:#ccc"><input type="checkbox" id="colorToggle" checked> Color</label><a id="stl" class="btn hide">Download .stl</a><a id="glb" class="btn hide">Download .glb</a><a id="obj" class="btn hide">Download .obj</a></div>
-</section>
-<canvas id="snap" class="hide"></canvas>
+.head{display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap;margin-bottom:6px}.head>div{flex:1}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px;margin-top:8px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow:hidden;display:flex;flex-direction:column;color:inherit}
+a.card:hover{border-color:#3a3d45;text-decoration:none}
+.thumb{aspect-ratio:4/3;background:#000;position:relative;overflow:hidden}
+.thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.thumb .ph{position:absolute;inset:0;display:grid;place-items:center;color:#444;font-size:34px}
+.thumb .badge{position:absolute;left:10px;top:10px}
+.body{padding:12px 14px 14px;display:flex;flex-direction:column;gap:6px}
+.when{font-weight:600}.row{display:flex;gap:8px;align-items:center;justify-content:space-between}
+.view{color:#8ab4ff;font-size:14px}
+.empty{margin:48px auto;max-width:420px;text-align:center;padding:36px 24px;border:1px dashed #33363d;border-radius:18px}
+.empty .art{font-size:54px;line-height:1;margin-bottom:12px;opacity:.9}.empty h2{margin:0 0 6px;font-size:19px}.empty p{color:var(--muted);margin:0 0 20px}
+.skeleton{height:230px;border-radius:14px;background:linear-gradient(90deg,#17181b,#1f2125,#17181b);background-size:200% 100%;animation:sh 1.3s infinite}
+@keyframes sh{to{background-position:-200% 0}}
+</style></head><body>
+<header class="bar"><a class="brand" href="/">Face → 3D</a><nav><a class="on" href="/">Scans</a></nav><a class="btn" href="/scan">New scan</a></header>
+<main>
+  <div class="head"><div><h1>Your scans</h1><p class="sub" id="sub">Scans made in this browser.</p></div></div>
+  <div id="list"><div class="grid"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div></div>
+</main>
 <script>
-const $=id=>document.getElementById(id), say=t=>$("msg").textContent=t, sleep=ms=>new Promise(r=>setTimeout(r,ms));
-// name = what the user does; the server maps it to the model's view
-// Horizontal sweep, left -> right as seen in the (mirrored) preview. yaw > 0 = person turned to THEIR left.
-// turn_left / turn_right are the extreme views the model uses; the others are kept for texturing.
-const STEPS=[
- {name:"turn_left", label:"Left max",  prompt:"Turn your head to YOUR left — as far as you can"},
- {name:"yaw_p40",   label:"Left 40°",  prompt:"Turn about 40° to YOUR left"},
- {name:"yaw_p20",   label:"Left 20°",  prompt:"Turn slightly to YOUR left"},
- {name:"center",    label:"Center",    prompt:"Look straight at the camera"},
- {name:"yaw_n20",   label:"Right 20°", prompt:"Turn slightly to YOUR right"},
- {name:"yaw_n40",   label:"Right 40°", prompt:"Turn about 40° to YOUR right"},
- {name:"turn_right",label:"Right max", prompt:"Turn your head to YOUR right — as far as you can"},
-];
-const ORDER=["center","yaw_p20","yaw_p40","turn_left","yaw_n20","yaw_n40","turn_right"].map(n=>STEPS.find(s=>s.name===n));
-const REQUIRED=["center","turn_left","turn_right"];
-const shots={}, shotMeta={}, thumbs={}; let jobId=null, busy=false, submitted=false;
-const j=async(url,opt={})=>{const r=await fetch(url,{credentials:"same-origin",...opt});if(!r.ok)throw new Error((await r.text()).slice(0,200));return r.status===204?null:r.json()};
-
-for(const s of STEPS){const d=document.createElement("div");d.innerHTML=`<span>${s.label}</span>`;d.onclick=()=>jobId&&!busy&&!submitted&&capture([s]);$("strip").append(d);thumbs[s.name]=d}
-
-async function init(){
-  await j("/api/session",{method:"POST"});
-  const me=await j("/api/session"); if(me.email)$("email").value=me.email;
-  try{await (async()=>{const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:"user",width:{ideal:2560},height:{ideal:1440}},audio:false});$("cam").srcObject=s})();say("Ready. Loading face tracking…");import("./capture.js").then(m=>m.createTracker($("cam"))).then(t=>{tracker=t;say("Ready — guided capture on.")}).catch(e=>{console.warn("face tracking unavailable",e);say("Ready (timer capture; face tracking unavailable).")})}
-  catch(e){say("Camera error: "+e.message)}
-  const p=new URLSearchParams(location.search);
-  if(p.get("job"))return openResult(p.get("job"),p.get("t"));
-  const active=me.jobs.find(x=>x.status==="queued"||x.status==="running");
-  if(active)follow(active.id); else if(me.jobs.find(x=>x.status==="done"))openResult(me.jobs.find(x=>x.status==="done").id);
+// links from emails and older bookmarks: /?job=ID&t=TOKEN  ->  /view
+{const q=new URLSearchParams(location.search);if(q.get("job"))location.replace("/view"+location.search)}
+const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const LABEL={collecting:"Unfinished",queued:"Queued",running:"Working",done:"Ready",failed:"Failed"};
+const ago=d=>{const s=(Date.now()-new Date(d))/1000;if(s<60)return"Just now";if(s<3600)return Math.floor(s/60)+" min ago";if(s<86400)return Math.floor(s/3600)+" h ago";
+  const days=Math.floor(s/86400);return days<7?days+" day"+(days>1?"s":"")+" ago":new Date(d).toLocaleDateString()};
+let timer;
+function card(j){
+  const img=j.photos.includes("center")?`<img loading="lazy" alt="" src="/api/jobs/${j.id}/files/center">`:`<div class="ph">◐</div>`;
+  const busy=j.status==="queued"||j.status==="running";
+  const meta=j.params&&j.params.ensemble?`${j.params.ensemble>1?j.params.ensemble+"-run blend":"Single run"} · res ${j.params.resolution}`:`${j.photos.length} photo${j.photos.length==1?"":"s"}`;
+  const inner=`<div class="thumb">${img}<span class="badge pill ${j.status}">${LABEL[j.status]||j.status}</span></div>
+    <div class="body"><div class="row"><span class="when" title="${new Date(j.created_at).toLocaleString()}">${ago(j.created_at)}</span>${j.status==="collecting"?"":`<span class="view">${j.status==="done"?"View →":busy?"Watch →":"Details →"}</span>`}</div>
+    ${busy?`<progress max="1" value="${j.progress}"></progress><span class="muted">${esc(j.message||"")}</span>`:`<span class="muted">${j.status==="failed"?esc(j.error||j.message||"Something went wrong"):meta}</span>`}</div>`;
+  return j.status==="collecting"?`<div class="card" style="opacity:.65">${inner}</div>`:`<a class="card" href="/view?job=${j.id}">${inner}</a>`;
 }
-$("saveEmail").onclick=async()=>{try{await j("/api/session/email",{method:"PUT",headers:{"content-type":"application/json"},body:JSON.stringify({email:$("email").value})});say("Email saved.")}catch(e){say("Email not saved: "+e.message)}};
-
-function snapshot(){const v=$("cam"),c=$("snap");c.width=v.videoWidth;c.height=v.videoHeight;c.getContext("2d").drawImage(v,0,0);   // un-mirrored for the model
-  return new Promise(r=>c.toBlob(r,"image/jpeg",0.95))}
-
-let tracker=null;
-// guided-capture targets. yaw > 0 = person turned to THEIR left (the preview is mirrored, so that is screen-left).
-const TARGET={
- center:    {axis:"yaw", lo:-10, hi:10, soft:null},
- yaw_p20:   {axis:"yaw", lo:12,  hi:30, soft:8},
- yaw_p40:   {axis:"yaw", lo:32,  hi:50, soft:26},
- turn_left: {axis:"yaw", lo:50,  hi:90, soft:35},
- yaw_n20:   {axis:"yaw", lo:-30, hi:-12, soft:-8},
- yaw_n40:   {axis:"yaw", lo:-50, hi:-32, soft:-26},
- turn_right:{axis:"yaw", lo:-90, hi:-50, soft:-35},
-};
-const inBand=(t,p)=>{const v=p[t.axis];return v>=t.lo&&v<=t.hi};
-const reached=(s,p)=>{const t=TARGET[s.name];if(s.name==="center")return Math.abs(p.yaw)<10&&Math.abs(p.pitch)<12;return inBand(t,p)};
-const softReached=(s,p)=>{const t=TARGET[s.name];if(t.soft==null)return false;const v=p[t.axis];return t.soft>0?(v>=t.soft&&v<=t.hi):(v<=t.soft&&v>=t.lo)};
-let prevPose=[];
-function issues(s,p){
-  const out=[],b=p.bbox;
-  if(b.h<0.25)out.push("Move closer");else if(b.h>0.85)out.push("Move back");
-  if(s.name==="center"&&Math.abs(b.x+b.w/2-0.5)>0.2)out.push("Center your face");
-  if(p.luma<55)out.push("Too dark — face a light");else if(p.luma>215)out.push("Too bright");
-  if(s.name==="center"&&p.blink>0.5)out.push("Open your eyes");
-  if(p.jaw>0.3)out.push("Close your mouth");
-  prevPose.push([p.yaw,p.pitch]);if(prevPose.length>5)prevPose.shift();
-  if(prevPose.length>=4){const d=Math.max(...prevPose.map(q=>Math.abs(q[0]-prevPose[0][0])+Math.abs(q[1]-prevPose[0][1])));if(d>6)out.push("Hold still")}
-  return out;
-}
-function hud(s,p,iss){
-  const t=TARGET[s.name],g=$("gauge");g.classList.remove("hide");
-  const lo=t.axis==="yaw"?-90:-45,hi=t.axis==="yaw"?90:45,pos=v=>(100-(v-lo)/(hi-lo)*100);   // mirrored: positive = left side of the bar
-  const a=s.name==="center"?[-10,10]:[t.lo,t.hi];
-  $("gz").style.left=Math.min(pos(a[0]),pos(a[1]))+"%";$("gz").style.width=Math.abs(pos(a[0])-pos(a[1]))+"%";
-  $("gm").style.left=p?Math.max(0,Math.min(100,pos(p[t.axis])))+"%":"50%";
-  $("hint").textContent=!p?"I can't see your face":iss.join(" · ")||(reached(s,p)?"Hold…":"");
-}
-async function toBlob(bmp){const c=$("snap");c.width=bmp.width;c.height=bmp.height;c.getContext("2d").drawImage(bmp,0,0);return new Promise(r=>c.toBlob(r,"image/jpeg",0.95))}
-function score(s,p){let sc=Math.log(1+p.sharp);if(p.jaw>0.3)sc-=1.5;if(s.name==="center"&&p.blink>0.5)sc-=2;if(s.name.startsWith("turn"))sc+=Math.abs(p.yaw)/25;return sc}
-// wait for the pose, then collect ~1 s of frames and keep the best one
-async function guided(s,timeoutMs=25000){
-  const v=$("cam"),t0=performance.now();let good=0,soft0=null;prevPose=[];
-  for(;;){
-    await sleep(33);
-    const now=performance.now(),p=tracker.detect();
-    if(p===null&&!(v.readyState>=2))continue;
-    const iss=p?issues(s,p):[];hud(s,p,iss);
-    if(p){
-      if(reached(s,p)&&!iss.length){if(++good>=4)break}else good=0;
-      if(softReached(s,p)&&!iss.length){soft0??=now;if(now-soft0>3500)break}else soft0=null;
-    }else good=0;
-    if(now-t0>timeoutMs){return {blob:await toBlob(await createImageBitmap(v)),meta:{guided:false,reason:"timeout"}}}
-  }
-  $("hint").textContent="Hold still…";
-  // keep the 3 best frames of the hold; frames of the same steady pose are averaged (less sensor noise, finer skin detail)
-  let top=[];const end=performance.now()+1100;
-  while(performance.now()<end){
-    await sleep(33);const p=tracker.detect();if(!p)continue;
-    if(!(reached(s,p)||softReached(s,p)))continue;
-    const sc=score(s,p);
-    if(top.length<3||sc>top[top.length-1].sc){top.push({sc,p,bmp:await createImageBitmap(v)});top.sort((a,b)=>b.sc-a.sc);if(top.length>3)top.pop().bmp.close()}
-  }
-  if(!top.length)return {blob:await toBlob(await createImageBitmap(v)),meta:{guided:false,reason:"lost"}};
-  const best=top[0],p=best.p;
-  const same=top.filter(f=>Math.abs(f.p.yaw-p.yaw)<1.2&&Math.abs(f.p.pitch-p.pitch)<1.2&&Math.abs(f.p.bbox.x-p.bbox.x)<.004&&Math.abs(f.p.bbox.y-p.bbox.y)<.004);
-  let blob;
-  if(same.length>1){
-    const c=$("snap");c.width=best.bmp.width;c.height=best.bmp.height;const g=c.getContext("2d");
-    same.forEach((f,i)=>{g.globalAlpha=1/(i+1);g.drawImage(f.bmp,0,0)});g.globalAlpha=1;       // running mean of the frames
-    blob=await new Promise(r=>c.toBlob(r,"image/jpeg",0.95));
-  }else blob=await toBlob(best.bmp);
-  const nfr=same.length;top.forEach(f=>f.bmp.close());
-  return {blob,meta:{guided:true,frames:nfr,yaw:+p.yaw.toFixed(1),pitch:+p.pitch.toFixed(1),roll:+p.roll.toFixed(1),blink:+p.blink.toFixed(2),jaw:+p.jaw.toFixed(2),sharp:+p.sharp.toFixed(1),luma:+p.luma.toFixed(0)}};
-}
-async function timed(s){
-  for(let n=4;n>0;n--){$("count").textContent=n;await sleep(1000)}
-  $("count").textContent="";return {blob:await snapshot(),meta:{guided:false,reason:"no-tracker"}};
-}
-async function capture(steps){
-  busy=true;$("start").disabled=true;
+async function load(){
   try{
-    for(const s of steps){
-      for(const k in thumbs)thumbs[k].classList.remove("on");thumbs[s.name].classList.add("on");
-      $("prompt").textContent=s.prompt;
-      const r=tracker?await guided(s):await timed(s);
-      $("gauge").classList.add("hide");$("hint").textContent="";
-      $("flash").style.opacity=.9;setTimeout(()=>$("flash").style.opacity=0,120);
-      await j(`/api/jobs/${jobId}/photos/${s.name}`,{method:"PUT",headers:{"X-Capture-Meta":JSON.stringify(r.meta)},body:r.blob});
-      shots[s.name]=r.blob;shotMeta[s.name]=r.meta;thumbs[s.name].querySelector("img")?.remove();
-      const im=new Image();im.src=URL.createObjectURL(r.blob);thumbs[s.name].prepend(im);thumbs[s.name].classList.add("ok");
-      if(r.meta.guided&&s.name.startsWith("turn")&&Math.abs(r.meta.yaw)<60)say(`Captured at ${Math.abs(r.meta.yaw)}° — a bigger turn gives a better model (click the thumbnail to retake).`);
-      await sleep(400);
-    }
-    $("prompt").textContent="";for(const k in thumbs)thumbs[k].classList.remove("on");
-    const ready=REQUIRED.every(n=>shots[n]);
-    $("go").classList.toggle("hide",!ready);
-    say(ready?"Check the thumbnails (click one to retake it), then make the model.":"Keep going — center, left and right are required.");
-  }catch(e){say("Error: "+e.message);$("prompt").textContent=""}
-  finally{busy=false;$("start").disabled=false}
+    let r=await fetch("/api/jobs",{credentials:"same-origin"});
+    if(r.status===401){await fetch("/api/session",{method:"POST",credentials:"same-origin"});r=await fetch("/api/jobs",{credentials:"same-origin"})}
+    if(!r.ok)throw new Error(await r.text());
+    const d=await r.json(), jobs=d.jobs.filter(j=>!(j.status==="collecting"&&!j.photos.length));
+    document.getElementById("sub").textContent=jobs.length?`${jobs.length} scan${jobs.length==1?"":"s"} made in this browser.`:"Scans made in this browser.";
+    document.getElementById("list").innerHTML=jobs.length?`<div class="grid">${jobs.map(card).join("")}</div>`:
+      `<div class="empty"><div class="art">◐</div><h2>No scans yet</h2><p>Turn your head in front of your camera and we’ll build a 3D model of your face. It takes about a minute to capture.</p><a class="btn" href="/scan">Start your first scan</a></div>`;
+    clearInterval(timer);
+    if(jobs.some(j=>j.status==="queued"||j.status==="running"))timer=setInterval(load,4000);
+  }catch(e){document.getElementById("list").innerHTML=`<div class="empty"><h2>Couldn’t load your scans</h2><p>${esc(e.message)}</p><button onclick="load()">Try again</button></div>`}
 }
-const binOf=y=>{const a=Math.abs(y),pos=y>0;return a<10?"center":a<30?(pos?"yaw_p20":"yaw_n20"):a<50?(pos?"yaw_p40":"yaw_n40"):(pos?"turn_left":"turn_right")};
-function hudSweep(y,n){
-  $("gauge").classList.remove("hide");$("gz").style.width="0";
-  $("gm").style.left=Math.max(0,Math.min(100,100-(y+90)/180*100))+"%";
-  $("hint").textContent=`${n} angles captured`;
-}
-// Slowly turn one way: keep the sharpest frame seen in each 20° yaw bin. Ends when the turn peaks or stalls.
-async function sweepSide(sign,cand,maxYaw){
-  const v=$("cam"),t0=performance.now();let peak=0,tPeak=t0,lost=null;
-  for(;;){
-    await sleep(33);const now=performance.now(),p=tracker.detect();
-    if(!p){lost??=now;if(peak>=30&&now-lost>1200)break;if(now-t0>25000)break;continue}
-    lost=null;const y=sign*p.yaw;hudSweep(p.yaw,Object.keys(cand).length);
-    if(!(p.bbox.h<0.2||p.luma<45||p.luma>230||p.jaw>0.45)){
-      const name=binOf(p.yaw),sc=score({name},p);
-      if(!cand[name]||sc>cand[name].sc){cand[name]?.bmp.close();cand[name]={sc,p,bmp:await createImageBitmap(v)}}
-    }
-    if(y>peak){peak=y;tPeak=now;if(y>Math.abs(maxYaw[sign]||0))maxYaw[sign]=p.yaw}
-    if(peak>=58&&now-tPeak>600)break;              // reached the far turn and eased off
-    if(peak>=35&&now-tPeak>2500)break;             // stalled at a good turn
-    if(peak>=32&&y<peak-10)break;                  // turning back
-    if(now-t0>25000)break;
-  }
-  return peak;
-}
-async function sweepAll(){
-  busy=true;$("start").disabled=true;
-  try{
-    const save=async(s,blob,meta)=>{
-      await j(`/api/jobs/${jobId}/photos/${s.name}`,{method:"PUT",headers:{"X-Capture-Meta":JSON.stringify(meta)},body:blob});
-      shots[s.name]=blob;shotMeta[s.name]=meta;thumbs[s.name].querySelector("img")?.remove();
-      const im=new Image();im.src=URL.createObjectURL(blob);thumbs[s.name].prepend(im);thumbs[s.name].classList.add("ok");
-    };
-    const cs=STEPS.find(s=>s.name==="center");
-    for(const k in thumbs)thumbs[k].classList.remove("on");thumbs.center.classList.add("on");
-    $("prompt").textContent=cs.prompt;
-    const c=await guided(cs);
-    $("flash").style.opacity=.9;setTimeout(()=>$("flash").style.opacity=0,120);
-    await save(cs,c.blob,{...c.meta,slot:"center"});
-    const cand={},maxYaw={};
-    for(const k in thumbs)thumbs[k].classList.remove("on");thumbs.turn_left.classList.add("on");
-    $("prompt").textContent="Slowly turn your head to YOUR left — as far as you can, then ease off";
-    const pl=await sweepSide(+1,cand,maxYaw);
-    for(const k in thumbs)thumbs[k].classList.remove("on");thumbs.turn_right.classList.add("on");
-    $("prompt").textContent="Now slowly turn to YOUR right — as far as you can";
-    const pr=await sweepSide(-1,cand,maxYaw);
-    $("prompt").textContent="";$("gauge").classList.add("hide");$("hint").textContent="";
-    for(const k in thumbs)thumbs[k].classList.remove("on");
-    const missing=[];
-    for(const s of STEPS){
-      if(s.name==="center")continue;
-      let ent=cand[s.name],fallback=false;
-      if(!ent&&(s.name==="turn_left"||s.name==="turn_right")){      // the extreme view is required: use the furthest turn we got
-        const side=s.name==="turn_left"?1:-1;
-        if(maxYaw[side]&&Math.abs(maxYaw[side])>=25){ent=cand[binOf(maxYaw[side])];fallback=true}
-      }
-      if(!ent){missing.push(s.label);continue}
-      const p=ent.p;
-      await save(s,await toBlob(ent.bmp),{guided:true,sweep:true,fallback,slot:s.name,yaw:+p.yaw.toFixed(1),pitch:+p.pitch.toFixed(1),roll:+p.roll.toFixed(1),blink:+p.blink.toFixed(2),jaw:+p.jaw.toFixed(2),sharp:+p.sharp.toFixed(1),luma:+p.luma.toFixed(0)});
-    }
-    const ready=REQUIRED.every(n=>shots[n]);
-    $("go").classList.toggle("hide",!ready);
-    const got=STEPS.length-missing.length;
-    say(ready?`Captured ${got}/7 angles (furthest turns: ${Math.round(maxYaw[1]||0)}° left, ${Math.round(Math.abs(maxYaw[-1]||0))}° right). Click a thumbnail to retake one, or make the model.`
-            :`Couldn't get a clear left/right turn (${missing.join(", ")}). Click those thumbnails to retake them.`);
-  }catch(e){say("Error: "+e.message);$("prompt").textContent="";$("gauge").classList.add("hide")}
-  finally{busy=false;$("start").disabled=false}
-}
-$("start").onclick=async()=>{
-  jobId=(await j("/api/jobs",{method:"POST"})).id;submitted=false;for(const k in shots)delete shots[k];
-  for(const k in thumbs){thumbs[k].classList.remove("ok");thumbs[k].querySelector("img")?.remove()}
-  tracker?sweepAll():capture(ORDER)};
-$("go").onclick=async()=>{
-  const [steps,resolution,ensemble]=$("quality").value.split(",").map(Number);
-  try{await j(`/api/jobs/${jobId}/submit`,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({steps,resolution,ensemble})});
-    $("go").classList.add("hide");submitted=true;follow(jobId)}catch(e){say("Error: "+e.message)}
-};
-async function follow(id){
-  $("bar").classList.remove("hide");
-  for(;;){
-    const x=await j(`/api/jobs/${id}`);$("bar").value=x.progress;
-    if(x.status==="done"){$("bar").classList.add("hide");say("Done."+(x.emailed_at?" Emailed to you.":""));return openResult(id)}
-    if(x.status==="failed"){$("bar").classList.add("hide");return say("Failed: "+(x.error||"unknown"))}
-    say(`${x.status==="queued"?"Queued":"Working"} — ${x.message||""} (${Math.round(x.progress*100)}%)`);
-    await sleep(1500);
-  }
-}
-function openResult(id,t){
-  const q=t?`?t=${encodeURIComponent(t)}`:"";
-  $("empty").classList.add("hide");if(!window.showSTL||!window.showGLB)return setTimeout(()=>openResult(id,t),200);
-  const urls={stl:`/api/jobs/${id}/files/stl${q}`,glb:`/api/jobs/${id}/files/glb${q}`};
-  const show=()=>$("colorToggle").checked?window.showGLB(urls.glb,()=>window.showSTL(urls.stl)):window.showSTL(urls.stl);
-  $("colorToggle").onchange=show;$("colorLbl").classList.remove("hide");show();
-  for(const e of["stl","glb","obj"]){const a=$(e);a.href=`/api/jobs/${id}/files/${e}${q}`;a.classList.remove("hide")}
-}
-init();
-</script>
-<script type="module">
-import * as THREE from "three";
-import {OrbitControls} from "./vendor/OrbitControls.js";
-import {STLLoader} from "./vendor/STLLoader.js";
-import {GLTFLoader} from "./vendor/GLTFLoader.js";
-const host=document.getElementById("viewer");
-const renderer=new THREE.WebGLRenderer({antialias:true});renderer.setPixelRatio(Math.min(devicePixelRatio||1,2));host.appendChild(renderer.domElement);
-const scene=new THREE.Scene();scene.background=new THREE.Color(0x0a0a0a);
-const camera=new THREE.PerspectiveCamera(35,1,0.1,5000);camera.up.set(0,0,1);   // STL is Z-up
-const controls=new OrbitControls(camera,renderer.domElement);controls.enableDamping=true;controls.autoRotate=true;controls.autoRotateSpeed=1.5;
-scene.add(new THREE.HemisphereLight(0xffffff,0x222233,1.2));
-const key=new THREE.DirectionalLight(0xffffff,2.2);scene.add(key);
-const grid=new THREE.GridHelper(300,30,0x444444,0x222222);grid.rotation.x=Math.PI/2;scene.add(grid);
-let mesh=null;
-function resize(){const w=host.clientWidth,h=host.clientHeight;if(!w||!h)return;renderer.setSize(w,h);camera.aspect=w/h;camera.updateProjectionMatrix()}
-new ResizeObserver(resize).observe(host);resize();
-window.showSTL=url=>new STLLoader().load(url,g=>{
-  if(mesh){scene.remove(mesh);mesh.geometry.dispose()}
-  g.computeVertexNormals();
-  mesh=new THREE.Mesh(g,new THREE.MeshStandardMaterial({color:0xc9ccd4,roughness:.55,metalness:.05}));
-  scene.add(mesh);g.computeBoundingBox();
-  const c=new THREE.Vector3();g.boundingBox.getCenter(c);const s=g.boundingBox.getSize(new THREE.Vector3()).length();
-  controls.target.copy(c);camera.position.set(c.x,c.y-s*1.3,c.z+s*.2);controls.update();
-});
-// colour GLB (Hunyuan frame: Y-up, +z front) shown in the same Z-up, 100 mm frame as the STL; falls back to the STL on error
-window.showGLB=(url,onFail)=>new GLTFLoader().load(url,r=>{
-  let m=null;r.scene.traverse(o=>{if(o.isMesh&&!m)m=o});
-  if(!m)return onFail&&onFail();
-  if(mesh){scene.remove(mesh);mesh.geometry.dispose()}
-  const hasCol=!!m.geometry.attributes.color;
-  if(!m.geometry.attributes.normal)m.geometry.computeVertexNormals();
-  m.material=new THREE.MeshStandardMaterial({vertexColors:hasCol,color:hasCol?0xffffff:0xc9ccd4,roughness:.85,metalness:0});
-  m.geometry.computeBoundingBox();const k=100/m.geometry.boundingBox.getSize(new THREE.Vector3()).y;
-  m.rotation.set(Math.PI/2,0,0);m.scale.setScalar(k);m.position.set(0,0,0);m.updateMatrixWorld(true);
-  let box=new THREE.Box3().setFromObject(m),c=box.getCenter(new THREE.Vector3());
-  m.position.set(-c.x,-c.y,-box.min.z);scene.add(m);mesh=m;m.updateMatrixWorld(true);
-  box=new THREE.Box3().setFromObject(m);c=box.getCenter(new THREE.Vector3());const s=box.getSize(new THREE.Vector3()).length();
-  controls.target.copy(c);camera.position.set(c.x,c.y-s*1.3,c.z+s*.2);controls.update();
-},undefined,()=>onFail&&onFail());
-renderer.setAnimationLoop(()=>{key.position.copy(camera.position).add(new THREE.Vector3(60,0,80));controls.update();renderer.render(scene,camera)});
-</script>
-</body></html>
+load();
+</script></body></html>

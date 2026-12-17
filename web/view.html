@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#0f1012">
+<title>Scan · Face → 3D</title><link rel="stylesheet" href="/ui.css">
+<script type="importmap">{"imports":{"three":"./vendor/three.module.js"}}</script>
+<style>
+.top{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px}.top .grow{flex:1;min-width:0}
+.stage{background:#0a0a0a;border:1px solid var(--line);border-radius:16px;position:relative;overflow:hidden;aspect-ratio:4/3;max-height:72vh;width:100%}
+#viewer{width:100%;height:100%}#viewer canvas{width:100%;height:100%;display:block;touch-action:none;outline:0}
+.panel{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;padding:32px 24px;min-height:340px;
+  background:var(--panel);border:1px solid var(--line);border-radius:16px}
+.panel h2{margin:0;font-size:20px}.panel p{margin:0;color:var(--muted);max-width:440px}
+.prog{width:min(360px,100%);display:flex;flex-direction:column;gap:8px}.prog .pct{font-variant-numeric:tabular-nums;color:var(--text);font-weight:600}
+.steps{display:flex;gap:6px;flex-wrap:wrap;justify-content:center;margin-top:4px}.steps span{font-size:12px;color:#666;border:1px solid #2b2d33;border-radius:10px;padding:2px 9px}
+.steps span.on{color:var(--text);border-color:var(--accent)}.steps span.past{color:#9ad0ae;border-color:#25563a}
+.tools{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:14px}
+.tools label{display:flex;gap:8px;align-items:center;color:var(--text);font-size:14px;cursor:pointer;margin-right:6px}
+.tools .dl{display:flex;gap:8px;flex-wrap:wrap}
+</style></head><body>
+<header class="bar"><a class="brand" href="/">Face → 3D</a><nav><a href="/">Scans</a></nav><a class="btn" href="/scan">New scan</a></header>
+<main>
+  <div class="top"><a href="/" class="muted">← All scans</a><div class="grow"></div><span id="status" class="pill hide"></span></div>
+  <h1 id="title">Scan</h1><p class="sub" id="when">&nbsp;</p>
+
+  <div id="loading" class="panel hide">
+    <div class="spinner"></div>
+    <h2 id="lh">Building your 3D model…</h2>
+    <div class="prog"><progress id="bar" max="1" value="0"></progress><span class="pct" id="pct"></span><span class="muted" id="lmsg"></span></div>
+    <div class="steps" id="steps"></div>
+    <p id="lnote">This usually takes a few minutes. You can close this page — the scan will be waiting in your list.</p>
+  </div>
+
+  <div id="problem" class="panel hide"><h2 id="ph"></h2><p id="pmsg"></p><div class="tools" style="justify-content:center"><a class="btn" href="/scan">Start a new scan</a><a class="btn alt" href="/">Back to scans</a></div></div>
+
+  <div id="result" class="hide">
+    <div class="stage"><div id="viewer"></div></div>
+    <div class="tools">
+      <label id="colorLbl" class="hide"><input type="checkbox" id="colorToggle" checked> Colour</label>
+      <div class="dl"><a id="stl" class="btn alt">Download .stl</a><a id="glb" class="btn alt">.glb</a><a id="obj" class="btn alt">.obj</a></div>
+      <div class="grow" style="flex:1"></div><a class="btn" href="/scan">New scan</a>
+    </div>
+    <p class="muted" id="emailed"></p>
+  </div>
+</main>
+<script>
+const $=id=>document.getElementById(id), sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const q=new URLSearchParams(location.search), id=q.get("job"), tok=q.get("t"), tq=tok?`?t=${encodeURIComponent(tok)}`:"";
+const STAGES=[["Queued",p=>p<0.03],["Preparing photos",p=>p<0.2],["Generating shape",p=>p<0.85],["Colouring",p=>p<0.9],["Finishing",p=>true]];
+const when=d=>new Date(d).toLocaleString([], {dateStyle:"medium", timeStyle:"short"});
+let shown=null;
+function show(which){for(const k of ["loading","problem","result"])$(k).classList.toggle("hide",k!==which);shown=which}
+function pill(s){const e=$("status");e.className="pill "+s;e.textContent={queued:"Queued",running:"Working",done:"Ready",failed:"Failed",collecting:"Unfinished"}[s]||s}
+function problem(h,m){show("problem");$("ph").textContent=h;$("pmsg").textContent=m}
+async function poll(){
+  if(!id)return problem("No scan selected","Open a scan from your list.");
+  for(;;){
+    let r;try{r=await fetch(`/api/jobs/${encodeURIComponent(id)}${tq}`,{credentials:"same-origin"})}catch{await sleep(3000);continue}
+    if(r.status===404)return problem("Scan not found","It may have been removed, or the link belongs to a different browser.");
+    if(!r.ok){await sleep(3000);continue}
+    const x=await r.json();
+    $("when").textContent=`Started ${when(x.submitted_at||x.created_at)}`;$("title").textContent="Your scan";pill(x.status);
+    if(x.status==="done")return done(x);
+    if(x.status==="failed")return problem("This scan didn’t finish",x.error||x.message||"Something went wrong on our side. Try scanning again.");
+    if(x.status==="collecting")return problem("This scan wasn’t submitted","The photos were captured but the model was never requested.");
+    if(shown!=="loading")show("loading");
+    const p=x.progress||0, queued=x.status==="queued";
+    $("lh").textContent=queued?"Waiting for a free worker…":"Building your 3D model…";
+    $("bar").value=p;$("pct").textContent=queued?"In the queue":`${Math.round(p*100)}%`;$("lmsg").textContent=queued?"":x.message||"";
+    let on=queued?0:STAGES.findIndex(s=>s[1](p));
+    $("steps").innerHTML=STAGES.map((s,i)=>`<span class="${i<on?"past":i===on?"on":""}">${s[0]}</span>`).join("");
+    await sleep(1500);
+  }
+}
+async function done(x){
+  show("result");
+  $("emailed").textContent=x.emailed_at?"We also emailed you the STL.":"";
+  while(!window.showSTL||!window.showGLB)await sleep(100);
+  const urls={stl:`/api/jobs/${id}/files/stl${tq}`,glb:`/api/jobs/${id}/files/glb${tq}`};
+  const go=()=>$("colorToggle").checked?window.showGLB(urls.glb,()=>window.showSTL(urls.stl)):window.showSTL(urls.stl);
+  $("colorToggle").onchange=go;$("colorLbl").classList.remove("hide");go();
+  for(const e of ["stl","glb","obj"]){$(e).href=`/api/jobs/${id}/files/${e}${tq}`;$(e).classList.toggle("hide",!x.files.includes(e))}
+}
+poll();
+</script>
+<script type="module">
+import * as THREE from "three";
+import {OrbitControls} from "./vendor/OrbitControls.js";
+import {STLLoader} from "./vendor/STLLoader.js";
+import {GLTFLoader} from "./vendor/GLTFLoader.js";
+const host=document.getElementById("viewer");
+const renderer=new THREE.WebGLRenderer({antialias:true});renderer.setPixelRatio(Math.min(devicePixelRatio||1,2));host.appendChild(renderer.domElement);
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x0a0a0a);
+const camera=new THREE.PerspectiveCamera(35,1,0.1,5000);camera.up.set(0,0,1);   // STL is Z-up
+const controls=new OrbitControls(camera,renderer.domElement);controls.enableDamping=true;controls.autoRotate=true;controls.autoRotateSpeed=1.5;
+scene.add(new THREE.HemisphereLight(0xffffff,0x222233,1.2));
+const key=new THREE.DirectionalLight(0xffffff,2.2);scene.add(key);
+const grid=new THREE.GridHelper(300,30,0x444444,0x222222);grid.rotation.x=Math.PI/2;scene.add(grid);
+let mesh=null;
+function resize(){const w=host.clientWidth,h=host.clientHeight;if(!w||!h)return;renderer.setSize(w,h);camera.aspect=w/h;camera.updateProjectionMatrix()}
+new ResizeObserver(resize).observe(host);resize();
+window.showSTL=url=>new STLLoader().load(url,g=>{
+  if(mesh){scene.remove(mesh);mesh.geometry.dispose()}
+  g.computeVertexNormals();
+  mesh=new THREE.Mesh(g,new THREE.MeshStandardMaterial({color:0xc9ccd4,roughness:.55,metalness:.05}));
+  scene.add(mesh);g.computeBoundingBox();
+  const c=new THREE.Vector3();g.boundingBox.getCenter(c);const s=g.boundingBox.getSize(new THREE.Vector3()).length();
+  controls.target.copy(c);camera.position.set(c.x,c.y-s*1.3,c.z+s*.2);controls.update();
+});
+// colour GLB (Hunyuan frame: Y-up, +z front) shown in the same Z-up, 100 mm frame as the STL; falls back to the STL on error
+window.showGLB=(url,onFail)=>new GLTFLoader().load(url,r=>{
+  let m=null;r.scene.traverse(o=>{if(o.isMesh&&!m)m=o});
+  if(!m)return onFail&&onFail();
+  if(mesh){scene.remove(mesh);mesh.geometry.dispose()}
+  const hasCol=!!m.geometry.attributes.color;
+  if(!m.geometry.attributes.normal)m.geometry.computeVertexNormals();
+  m.material=new THREE.MeshStandardMaterial({vertexColors:hasCol,color:hasCol?0xffffff:0xc9ccd4,roughness:.85,metalness:0});
+  m.geometry.computeBoundingBox();const k=100/m.geometry.boundingBox.getSize(new THREE.Vector3()).y;
+  m.rotation.set(Math.PI/2,0,0);m.scale.setScalar(k);m.position.set(0,0,0);m.updateMatrixWorld(true);
+  let box=new THREE.Box3().setFromObject(m),c=box.getCenter(new THREE.Vector3());
+  m.position.set(-c.x,-c.y,-box.min.z);scene.add(m);mesh=m;m.updateMatrixWorld(true);
+  box=new THREE.Box3().setFromObject(m);c=box.getCenter(new THREE.Vector3());const s=box.getSize(new THREE.Vector3()).length();
+  controls.target.copy(c);camera.position.set(c.x,c.y-s*1.3,c.z+s*.2);controls.update();
+},undefined,()=>onFail&&onFail());
+renderer.setAnimationLoop(()=>{key.position.copy(camera.position).add(new THREE.Vector3(60,0,80));controls.update();renderer.render(scene,camera)});
+</script>
+</body></html>

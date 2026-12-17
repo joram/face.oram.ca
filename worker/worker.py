@@ -63,7 +63,7 @@ def send_email(job, stl_path):
         return False, "no email associated with session"
     if not SMTP_HOST:
         return False, "SMTP_HOST not configured"
-    link = f"{PUBLIC_URL}/?job={job['id']}&t={job['access_token']}"
+    link = f"{PUBLIC_URL}/view?job={job['id']}&t={job['access_token']}"
     msg = EmailMessage()
     msg["Subject"], msg["From"], msg["To"] = "Your 3D face model is ready", SMTP_FROM, job["email"]
     size = stl_path.stat().st_size

@@ -550,6 +550,34 @@ def admin_delete_sessions(body: DeleteIn):
     return {"deleted": deleted, "refused": refused}
 
 
+class DeleteJobsIn(BaseModel):
+    jobs: list[str]
+
+
+@app.post("/api/admin/jobs/delete", dependencies=[Depends(require_admin)])
+def admin_delete_jobs(body: DeleteJobsIn):
+    """delete scans (single or aggregate) with their photos and results. Queued/running jobs must be cancelled first
+    (aggregates) or finish (singles); a capture a queued/running aggregate will read is protected too."""
+    deleted, refused = 0, []
+    with pool.connection() as c:
+        busy_sources = set()
+        for a in c.execute("select params from jobs where kind='aggregate' and status in ('queued','running')").fetchall():
+            busy_sources |= {x["job"] for x in a["params"].get("sources", [])}
+        for jid in body.jobs[:200]:
+            try:
+                j = c.execute("select * from jobs where id=%s", (jid,)).fetchone()
+            except psycopg.errors.InvalidTextRepresentation:
+                j = None
+            if not j:
+                continue
+            if j["status"] in ("queued", "running") or str(j["id"]) in busy_sources:
+                refused.append(jid); continue
+            shutil.rmtree(job_dir(j), ignore_errors=True)
+            c.execute("delete from jobs where id=%s", (j["id"],))
+            deleted += 1
+    return {"deleted": deleted, "refused": refused}
+
+
 @app.put("/api/admin/groups/{gid}", dependencies=[Depends(require_admin)])
 def admin_group_rename(gid: str, body: GroupIn):
     with pool.connection() as c:
@@ -632,6 +660,11 @@ def health():
     with pool.connection() as c:
         q = c.execute("select status, count(*) n from jobs group by status").fetchall()
     return {"ok": True, "jobs": {r["status"]: r["n"] for r in q}}
+
+
+PAGES = {"scan": "scan.html", "view": "view.html", "admin": "admin.html"}   # clean URLs (nginx does the same in production)
+for _path, _file in PAGES.items():
+    app.add_api_route(f"/{_path}", (lambda f: (lambda: FileResponse(WEB / f)))(_file), methods=["GET"], include_in_schema=False)
 
 
 if WEB.is_dir():   # dev convenience; in production the face-web (nginx) image serves the UI

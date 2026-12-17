@@ -1,0 +1,22 @@
+/* shared look for the scans list, capture and view pages */
+:root{color-scheme:dark;--bg:#0f1012;--panel:#17181b;--line:#26282d;--text:#eceef2;--muted:#8b909a;--accent:#3b7bf2;--ok:#1f5a38;--warn:#6b5a1a;--bad:#7a2b2b}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--text);
+  padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+a{color:#8ab4ff;text-decoration:none}a:hover{text-decoration:underline}
+.bar{display:flex;align-items:center;gap:16px;padding:12px 20px;border-bottom:1px solid var(--line);position:sticky;top:0;background:#0f1012ee;backdrop-filter:blur(8px);z-index:5}
+.brand{font-weight:700;color:var(--text);font-size:16px}.brand:hover{text-decoration:none}
+.bar nav{display:flex;gap:14px;flex:1}.bar nav a{color:var(--muted)}.bar nav a.on{color:var(--text)}
+main{max-width:1000px;margin:0 auto;padding:24px 20px 48px}main.narrow{max-width:760px}
+h1{font-size:24px;margin:0 0 4px;font-weight:650}.sub{color:var(--muted);margin:0 0 20px}
+.btn,button{background:var(--accent);color:#fff;border:0;border-radius:9px;padding:10px 18px;font:inherit;cursor:pointer;min-height:42px;display:inline-flex;align-items:center;justify-content:center;gap:8px;text-decoration:none}
+.btn:hover{text-decoration:none;filter:brightness(1.1)}.btn.alt,button.alt{background:#2b2d33;color:var(--text)}button:disabled{opacity:.4;cursor:default}
+.hide{display:none!important}.muted{color:var(--muted);font-size:13px}
+.pill{display:inline-block;font-size:12px;border-radius:10px;padding:1px 9px;background:#2b2d33;color:#ccc;font-weight:500}
+.pill.done{background:var(--ok);color:#d7f5e3}.pill.running,.pill.queued{background:var(--warn);color:#fbe9a8}.pill.failed{background:var(--bad);color:#ffd4d4}
+input,select{background:#1d1f23;color:var(--text);border:1px solid #33363d;border-radius:8px;padding:9px 10px;font:inherit;min-height:42px}
+progress{appearance:none;width:100%;height:8px;border:0;border-radius:4px;background:#2b2d33;overflow:hidden}
+progress::-webkit-progress-bar{background:#2b2d33}progress::-webkit-progress-value{background:var(--accent);transition:width .6s}progress::-moz-progress-bar{background:var(--accent)}
+@keyframes spin{to{transform:rotate(360deg)}}
+.spinner{width:44px;height:44px;border-radius:50%;border:4px solid #2b2d33;border-top-color:var(--accent);animation:spin 1s linear infinite}
+@media(max-width:600px){main{padding:16px 14px 40px}.bar{padding:10px 14px}h1{font-size:21px}input,select,.btn,button{font-size:16px}}
