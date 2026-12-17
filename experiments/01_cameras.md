@@ -49,3 +49,31 @@ across views and this test overstates absolute accuracy; it shows consistency, n
 is mesh-vs-photo disagreement; that is the signal a surface refinement (plan F05/F06) would use. (3) The nominal capture yaw hints
 are poor (e.g. "50 deg" photos measure 28-47 deg), so yaw should come from PnP, not from the capture metadata.
 Next: sparse triangulation of skin features (SIFT) with these cameras, then normal-displacement of the face region (F05/F06).
+
+---
+
+# Experiment 3 — sparse skin-feature triangulation (plan F05)
+
+Code: `worker/multiview.py`, `scripts/experiment_triangulate.py`. Same 24 photos / 4 scans / landmark-driven cameras as experiment 2
+(all landmarks used for the poses this time). Face-ROI RootSIFT (CLAHE, 1.6x upsampled, contrast 0.004), mutual + ratio 0.88, MAGSAC
+fundamental-matrix verification that does not use our cameras, triangulation under our cameras, reject negative depth / reprojection
+> 2.5 px / ray angle < 4 deg. Pairs: relative yaw 6-40 deg (131 pairs: 25 same-session, 106 cross-session).
+
+| | default settings | tuned (more features) |
+|---|---|---|
+| features per photo | 593 | 1291 |
+| triangulated points (all pairs) | 114 | 219 |
+| median per pair: same session / cross session | 2 / 0 | 1 / 0 |
+| triangulated points vs model, median abs distance (% head height) | 2.3 | 2.4 |
+| within 1 % of the model | 28 % | 19 % |
+
+Result: **fails the plan's acceptance for F05.** A webcam face has too little matchable skin texture: most mutual matches are wrong
+(RANSAC keeps ~14 of ~70), only ~200 points survive across 131 pairs, and their scatter (std ~1.7 % of head height) is larger than
+the detail we want to add, so they cannot correct the prior. Cross-session pairs are worse (different lighting/expression, 3.6 % vs
+2.1 %). The cameras themselves are fine (median reprojection of the verified matches ~1 px). Per the plan, we keep the prior and
+do not manufacture detail from these.
+
+Not tried yet (candidates, in order): (a) warp one photo into another through the current mesh and the cameras, then measure the
+residual with dense optical flow (a photometric displacement of the prior, no feature matching); (b) a learned dense matcher
+(RoMa / LoFTR; GPU, fits the worker image); (c) the plan's section 6 capture changes (25-50 sharp frames, +-20 deg pitch, 5 deg
+spacing), which raise overlap; small baselines help matching a lot.
