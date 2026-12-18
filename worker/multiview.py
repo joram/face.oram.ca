@@ -158,7 +158,9 @@ def loftr_match(oa, ob, conf=0.5, ransac_px=2.0, size=640):
     import torch, kornia.feature as KF
     if _loftr is None:
         _loftr = KF.LoFTR(pretrained="outdoor").cuda().eval()
-    (ga, (ax, ay, asc)), (gb, (bx, by, bsc)) = _crop(oa, size), _crop(ob, size)
+    for o in (oa, ob):
+        if getattr(o, "_crop_cache", None) is None: o._crop_cache = _crop(o, size)
+    (ga, (ax, ay, asc)), (gb, (bx, by, bsc)) = oa._crop_cache, ob._crop_cache
     ta = torch.from_numpy(ga)[None, None].float().cuda() / 255; tb = torch.from_numpy(gb)[None, None].float().cuda() / 255
     with torch.no_grad():
         r = _loftr({"image0": ta, "image1": tb})
@@ -167,6 +169,9 @@ def loftr_match(oa, ob, conf=0.5, ransac_px=2.0, size=640):
     a = k0[keep] * asc + [ax, ay]; b = k1[keep] * bsc + [bx, by]
     def inside(o, p):
         x, y = np.round(p).astype(int); m = o.view.mask
+        if m is None:                                          # no head mask for this photo: the face landmark box (+15 %)
+            lo, hi = o.lm.min(0), o.lm.max(0); pad = 0.15 * (hi - lo)
+            return (x >= lo[0] - pad[0]) & (x <= hi[0] + pad[0]) & (y >= lo[1] - pad[1]) & (y <= hi[1] + pad[1])
         return (x >= 0) & (y >= 0) & (x < m.shape[1]) & (y < m.shape[0]) & m[np.clip(y, 0, m.shape[0] - 1), np.clip(x, 0, m.shape[1] - 1)]
     ok = inside(oa, a.T) & inside(ob, b.T)
     a, b = a[ok], b[ok]
@@ -235,3 +240,34 @@ def triangulate_track(cams, obs_, max_reproj=2.5, min_views=3, min_angle=5.0):
             return (X, float(np.sqrt(np.mean(np.square(err)))), len(obs_)) if ang >= min_angle else None
         obs_.pop(worst)
     return None
+
+
+# ---------------------------------------------------------------- placing the model among the cameras
+def fit_placement(mesh, cams, masks, iters=300, log=print):
+    """ONE similarity placing the model among the fixed cameras, maximising the head-silhouette overlap with `masks` ({photo id: bool mask
+    at full resolution}).  returns (placed mesh, mean IoU)"""
+    import trimesh
+    from scipy import optimize
+    from scipy.spatial.transform import Rotation
+    Fs = np.asarray(mesh.faces)[np.random.default_rng(0).choice(len(mesh.faces), min(30000, len(mesh.faces)), replace=False)]
+    Vm = np.asarray(mesh.vertices)
+    prep = []
+    for i, m in masks.items():
+        k = min(1.0, 180.0 / max(m.shape))
+        mk = cv2.resize(m.astype(np.uint8), (int(m.shape[1] * k), int(m.shape[0] * k)), interpolation=cv2.INTER_NEAREST).astype(bool)
+        r0 = int(np.argmax(mk.any(1))); prep.append((i, k, mk, r0, int(r0 + 0.5 * mk.shape[0])))
+
+    def mean_iou(G):
+        Vg = np.exp(G[0]) * Vm @ Rotation.from_rotvec(G[1:4]).as_matrix().T + G[4:7]; out = []
+        for i, k, mk, r0, r1 in prep:
+            c = cameras.PnPCamera(cams[i].f * k, cams[i].cx * k, cams[i].cy * k, mk.shape[1], mk.shape[0], cams[i].R, cams[i].t)
+            sil = cameras.silhouette(c, Vg, Fs)[r0:r1]; m_ = mk[r0:r1]
+            out.append((sil & m_).sum() / max((sil | m_).sum(), 1))
+        return float(np.mean(out))
+    G0 = np.zeros(7); h = np.ptp(Vm[:, 1]) / 2
+    step = np.array([0.04, 0.03, 0.03, 0.03, 0.05 * h, 0.05 * h, 0.05 * h])
+    sim = np.vstack([G0] + [G0 + np.eye(7)[j] * step[j] for j in range(7)])
+    r = optimize.minimize(lambda g: 1 - mean_iou(g), G0, method="Nelder-Mead", options=dict(initial_simplex=sim, maxiter=iters, xatol=1e-4, fatol=1e-5))
+    G = r.x
+    Vg = np.exp(G[0]) * Vm @ Rotation.from_rotvec(G[1:4]).as_matrix().T + G[4:7]
+    return trimesh.Trimesh(Vg, mesh.faces, process=False), 1 - r.fun

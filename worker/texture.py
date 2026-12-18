@@ -27,6 +27,7 @@ class View:
         self.k = min(1.0, WORK / max(self.H, self.W))
         self._res = {}
         self.p = None                               # (yaw, scale, tx, ty) in full-res pixels
+        self.cam = None                             # optional cameras.PnPCamera (full-res pixels): perspective, replaces p
 
     def at(self, k):
         """(img, mask, edge distance) at scale k"""
@@ -46,6 +47,28 @@ def project(P, Nn, yaw, s, tx, ty):
     zr = -P[:, 0] * sn + P[:, 2] * c
     nz = None if Nn is None else -Nn[:, 0] * sn + Nn[:, 2] * c
     return s * xr + tx, -s * P[:, 1] + ty, zr, nz
+
+
+def project_view(view, P, Nn, k, p=None):
+    """pixels (u, v) at scale k, a depth where larger = nearer the camera, and the facing cosine, for the view's camera:
+    the perspective camera when it has one, else the (yaw, scale, tx, ty) orthographic fit"""
+    if view.cam is not None:
+        c = view.cam
+        Xc = P @ c.R.T + c.t
+        u = c.f * Xc[:, 0] / Xc[:, 2] * k + c.cx * k
+        v = c.f * Xc[:, 1] / Xc[:, 2] * k + c.cy * k
+        nz = None
+        if Nn is not None:
+            d = -(c.R.T @ c.t) - P                                  # vertex -> camera centre
+            nz = (Nn * d).sum(1) / np.maximum(np.linalg.norm(d, axis=1), 1e-9)
+        return u, v, -Xc[:, 2], nz
+    yaw, s, tx, ty = view.p if p is None else p
+    return project(P, Nn, yaw, s * k, tx * k, ty * k)
+
+
+def view_yaw(view):
+    """head yaw of a fitted view in radians (centre = smallest |yaw|)"""
+    return view.p[0] if view.cam is None else np.radians(view.cam.yaw_deg())
 
 
 def silhouette(u, v, H, W):
@@ -85,8 +108,7 @@ def view_parts(view, p, P, Nn, k):
     """per-vertex colour, visibility*edge weight and facing cosine from one view, sampled at scale k"""
     img, mask, edge = view.at(k)
     H, W = mask.shape
-    yaw, s, tx, ty = p
-    u, v, z, nz = project(P, Nn, yaw, s * k, tx * k, ty * k)
+    u, v, z, nz = project_view(view, P, Nn, k, p)
     ui, vi = np.round(u).astype(int), np.round(v).astype(int)
     ins = (ui >= 0) & (ui < W) & (vi >= 0) & (vi < H)
     zb = np.full((H, W), -np.inf, np.float32)
@@ -163,7 +185,7 @@ def _splat(V, idx, col, view, k):
     """render per-vertex colours into a view's camera at scale k (z-buffered point splat, holes filled)"""
     img, mask, _ = view.at(k)
     H, W = mask.shape
-    u, v, z, _ = project(V[idx], None, view.p[0], view.p[1] * k, view.p[2] * k, view.p[3] * k)
+    u, v, z, _ = project_view(view, V[idx], None, k)
     ui, vi = np.round(u).astype(int), np.round(v).astype(int)
     ok = (ui >= 0) & (ui < W) & (vi >= 0) & (vi < H)
     zb = np.full((H, W), -np.inf)
@@ -210,7 +232,7 @@ def _flow_align(views, V, N, headm, C, BASE, NZ, GAIN, A, max_px=10.0):
         warped = np.stack([ndimage.map_coordinates(v.img[..., c], [yy + fv, xx + fu], order=1, mode="nearest")
                            for c in range(3)], -1)
         wv = View(v.name, warped, v.mask, 0.0)
-        wv.p = v.p
+        wv.p = v.p; wv.cam = v.cam
         col, _, _ = view_parts(wv, v.p, V, N, 1.0)
         out.append(np.clip(col * GAIN[i], 0, 1))
     return np.stack(out, 1)
@@ -226,15 +248,22 @@ def texture_mesh(mesh, views, log=lambda m: None, head_frac=0.55, do_refine=True
     Vs = V[::5]
     info = {"views": {}, "method": method}
 
-    log("Texture: fitting cameras to silhouettes")
-    for v in views:
-        v.p, iou = fit_silhouette(v, Vs, ymin, ymax)
-        info["views"][v.name] = {"yaw_init": round(float(np.degrees(v.yaw0)), 1),
-                                 "yaw_fit": round(float(np.degrees(v.p[0])), 1), "iou": round(float(iou), 3)}
-    views = sorted(views, key=lambda v: abs(v.p[0]))
+    calibrated = all(v.cam is not None for v in views)
+    if calibrated:
+        log("Texture: using the calibrated perspective cameras")
+        for v in views:
+            info["views"][v.name] = {"yaw_fit": round(float(np.degrees(view_yaw(v))), 1), "calibrated": True}
+        info["cameras"] = "perspective"
+    else:
+        log("Texture: fitting cameras to silhouettes")
+        for v in views:
+            v.p, iou = fit_silhouette(v, Vs, ymin, ymax)
+            info["views"][v.name] = {"yaw_init": round(float(np.degrees(v.yaw0)), 1),
+                                     "yaw_fit": round(float(np.degrees(v.p[0])), 1), "iou": round(float(iou), 3)}
+    views = sorted(views, key=lambda v: abs(view_yaw(v)))
     centre = views[0]
 
-    if do_refine and len(views) > 1:
+    if do_refine and len(views) > 1 and not calibrated:
         log("Texture: refining alignment by colour agreement")
         head = np.where(V[:, 1] > cut)[0]
         sel = head[::max(1, len(head) // 60000)]

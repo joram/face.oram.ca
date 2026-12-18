@@ -1,5 +1,5 @@
 """GPU worker: claims jobs from the API (shared API key), runs Hunyuan3D-2mv, uploads results, emails the user."""
-import os, socket, smtplib, sys, tempfile, time, traceback, uuid
+import os, re, socket, smtplib, sys, tempfile, time, traceback, uuid
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -130,13 +130,29 @@ class Engine:
         new, info = flame_prior.flame_eyes(mesh, views, lm, fl, log=log)
         return new, info
 
-    def texture(self, mesh, files, rgba, meta, log):
-        """colour the mesh from the capture photos (see texture.py); masks reuse the model-input background removal"""
+    def texture(self, mesh, files, rgba, meta, log, precision=False):
+        """colour the mesh from the capture photos (see texture.py); masks reuse the model-input background removal.
+        precision: the scan has precision frames: calibrated cameras + bundle adjustment first (precision.py); any failure falls back"""
         import numpy as np
         from PIL import Image
-        from texture import texture_mesh
-        views = self.photo_views(files, rgba, meta)
-        tm, info = texture_mesh(mesh, views, log=log)
+        from texture import texture_mesh, DEFAULT_YAW
+        tm = None
+        if precision:
+            task = PRIOR_DIR / "face_landmarker.task"
+            try:
+                if not task.exists():
+                    raise RuntimeError("face_landmarker.task not mounted")
+                import precision as prec
+                tm, info = prec.refine_and_texture(mesh, files, task, self.rembg, log=log)
+                self.precision_info = {k: v for k, v in info.items() if k != "texture"}
+                print(f"precision texture {self.precision_info}", flush=True)
+            except Exception as ex:
+                traceback.print_exc()
+                self.precision_info = {"fallback": f"{type(ex).__name__}: {ex}"[:200]}
+                tm = None
+        if tm is None:
+            views = self.photo_views({n: f for n, f in files.items() if n in DEFAULT_YAW}, rgba, meta)
+            tm, info = texture_mesh(mesh, views, log=log)
         # glTF COLOR_0 is linear; the photo colours are sRGB
         c = tm.visual.vertex_colors.astype(np.float64) / 255
         lin = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
@@ -248,6 +264,13 @@ class Engine:
             report(jid, 0.03 + 0.12 * i / len(names), f"Downloading {name}")
             files[name] = tmp / f"{name}.png"
             files[name].write_bytes(api("GET", f"/api/worker/jobs/{jid}/photos/{name}", params={"worker_id": WORKER_ID}).content)
+        px_files = {}
+        if want_tex and params.get("photo_refine"):                    # precision frames: texture-only extras, kept apart from the 7 standard views
+            px = sorted(n for n in job["photos"] if re.fullmatch(r"px\d{2}", n))
+            for i, name in enumerate(px):
+                report(jid, 0.12 + 0.03 * i / max(len(px), 1), f"Downloading precision frame {i + 1}/{len(px)}")
+                px_files[name] = tmp / f"{name}.png"
+                px_files[name].write_bytes(api("GET", f"/api/worker/jobs/{jid}/photos/{name}", params={"worker_id": WORKER_ID}).content)
         model_names = [n for n in names if n in VIEW_OF]
         for i, name in enumerate(model_names):
             report(jid, 0.05 + 0.12 * (i + .5) / len(model_names), f"Removing background: {name}")
@@ -284,8 +307,11 @@ class Engine:
         colored = None
         if want_tex and len(files) >= 2:
             try:
-                colored = self.texture(mesh, files, rgba, job.get("meta") or {}, lambda m: report(jid, 0.86, m))
+                self.precision_info = None
+                colored = self.texture(mesh, {**files, **px_files}, rgba, job.get("meta") or {}, lambda m: report(jid, 0.86, m), precision=bool(px_files))
                 print(f"[{jid[:8]}] texture {colored[1]}", flush=True)
+                if self.precision_info:
+                    self.last_info = {"precision": self.precision_info}
             except Exception:
                 traceback.print_exc()          # texturing is a bonus: never fail the job over it
         (colored[0] if colored else mesh).export(str(out["glb"]), include_normals=True)

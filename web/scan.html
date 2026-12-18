@@ -296,7 +296,7 @@ $("start").onclick=async()=>{
 $("go").onclick=async()=>{
   if(busy){say("Still capturing / uploading — wait for it to finish.");return}
   const [steps,resolution,ensemble]=$("quality").value.split(",").map(Number);
-  try{await j(`/api/jobs/${jobId}/submit`,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({steps,resolution,ensemble})});
+  try{await j(`/api/jobs/${jobId}/submit`,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({steps,resolution,ensemble,photo_refine:pxN>0})});
     $("go").classList.add("hide");submitted=true;location.href=`/view?job=${jobId}`}catch(e){say("Error: "+e.message)}
 };
 init();

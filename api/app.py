@@ -238,6 +238,7 @@ class SubmitIn(BaseModel):
     resolution: int = 320
     ensemble: int = 5      # >= 3: run the model that many times, align on the face and fuse
     texture: bool = True   # colour the mesh from the capture photos (GLB)
+    photo_refine: bool = False   # scans with precision frames: calibrated cameras + bundle adjustment for the texture (worker/precision.py)
 
 
 @app.post("/api/jobs/{job_id}/submit")
@@ -249,6 +250,8 @@ def submit(body: SubmitIn, job=Depends(own_job)):
     params = {"steps": max(3, min(body.steps, 50)), "resolution": max(128, min(body.resolution, 384)),
               "ensemble": 1 if body.ensemble < 3 else min(body.ensemble, 7),
               "texture": body.texture}
+    if body.photo_refine and any(re.fullmatch(r"px\d{2}", n) for n in have):       # only when the precision frames really are there
+        params["photo_refine"] = True
     with pool.connection() as c:
         r = c.execute("""update jobs set status='queued', params=%s, submitted_at=now(), message='Waiting for a worker'
                          where id=%s and status='collecting' returning *""", (Jsonb(params), job["id"])).fetchone()

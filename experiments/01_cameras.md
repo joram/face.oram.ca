@@ -237,3 +237,23 @@ amplified x6 the field shows lumpy fold-over only at the edge of the supported a
 Net result of the camera/geometry line of work on this scan: bundle-adjusted cameras -16 % held-out error (the big win); pair-point
 displacement -2 to -4 % more; everything beyond that is noise-level with a webcam-quality input. The cameras are the reusable asset:
 they would also fix the texture stage's orthographic, yaw-only alignment (plan F09), which is the more visible improvement.
+
+---
+
+# Experiment 10 — photo-refined texturing, built (worker/precision.py), scan fde5ef07
+
+Pipeline (opt-in, only for scans with precision frames): landmarks -> PnP camera per photo -> LoFTR matches + bundle adjustment ->
+one model placement by head-silhouette overlap -> texture from 14 sharp, well-spread frames through the perspective cameras
+(`texture.project_view`; the old silhouette fit and colour-agreement refine are skipped).  The geometry is unchanged.
+Evaluation: 10 precision frames are used for camera solving but never as texture; each result is splatted into those cameras and compared
+with the photo on the face (colour L1 after exposure matching; high-pass correlation = whether skin detail lands in the right place).
+
+| texture | colour L1 | detail correlation |
+|---|---|---|
+| production (7 photos, orthographic silhouette fits) | 0.1135 | 0.009 |
+| calibrated cameras, same standard photos | 0.0862 (-24 %) | 0.190 |
+| calibrated cameras + 14 best precision frames | 0.0747 (-34 %) | 0.259 |
+
+Detail correlation of ~0 for the old path means its fine texture is effectively not registered to the face at all; with calibrated
+cameras it is.  Takes ~4 min on the GPU box (matching dominates).  Job flag `photo_refine` (set by scan.html when precision frames
+were uploaded); any failure falls back to the standard texture.  Test: `scripts/test_precision_texture.py`.

@@ -28,9 +28,11 @@ RUN python -c "from huggingface_hub import snapshot_download as d; d('tencent/Hu
 RUN uv pip install scipy
 # optional FLAME eye prior: MediaPipe landmarks, rtree for exact point-to-surface queries (FLAME data itself is mounted, not baked)
 RUN uv pip install mediapipe rtree scikit-image
+# photo_refine jobs: LoFTR feature matcher (kornia); its 44 MB checkpoint is fetched once at build (torch hub cache), not at run time
+RUN uv pip install kornia && python -c "import kornia.feature as KF; KF.LoFTR(pretrained='outdoor')"
 RUN apt-get update && apt-get install -y --no-install-recommends libegl1 libgles2 libspatialindex-c6 && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY worker/*.py .
+COPY worker/*.py worker/canonical_face_model.obj ./
 ENV HF_HUB_OFFLINE=1
 CMD ["python", "worker.py"]
