@@ -144,3 +144,86 @@ def solve_pnp(X, uv, f, cx, cy, W, H, thr_px, normals=None):
     err = np.linalg.norm(proj - uv, axis=1)
     inl = use & (err < 3 * thr_px)
     return cam, inl, float(np.median(err[inl])) if inl.any() else 1e9
+
+
+# ---------------------------------------------------------------- bundle adjustment on pairwise matches (experiment 8)
+def refine_cameras(cams, ids, matches, lm_obs, X3, vis, fix=(), w_lm=0.25, f_scale=1.0, max_nfev=40, shared_f=True, log=print):
+    """Refine the poses (and one shared focal length) of cameras `ids` so that verified pairwise matches satisfy the epipolar
+    constraint (Sampson distance, pixels) while the model's landmarks stay put (anchor: keeps the frame and scale of the model).
+    cams: {id: PnPCamera}; matches: list of (i, j, xi (n,2), xj (n,2)); lm_obs: {id: (468,2) pixels}; X3 (468,3) landmark positions in the
+    model frame; vis: {id: bool (468,) landmarks to use}; fix: ids that stay as they are.  returns ({id: new camera}, info)"""
+    from scipy.optimize import least_squares
+    from scipy.spatial.transform import Rotation
+    free = [c for c in ids if c not in fix]
+    pos = {c: k for k, c in enumerate(free)}
+    f0 = float(cams[ids[0]].f); cx, cy = cams[ids[0]].cx, cams[ids[0]].cy
+    rv0 = {c: Rotation.from_matrix(cams[c].R).as_rotvec() for c in ids}
+    x0 = np.concatenate([np.concatenate([rv0[c], cams[c].t]) for c in free] + [[f0]])
+    I = np.concatenate([np.full(len(m[2]), m[0]) for m in matches]); J = np.concatenate([np.full(len(m[2]), m[1]) for m in matches])
+    XI = np.concatenate([m[2] for m in matches]); XJ = np.concatenate([m[3] for m in matches])
+    lmc = [c for c in free if c in lm_obs]
+    LI = np.concatenate([np.full(int(vis[c].sum()), c) for c in lmc]); LX = np.concatenate([X3[vis[c]] for c in lmc]); LU = np.concatenate([lm_obs[c][vis[c]] for c in lmc])
+    n_ep, n_lm = len(I), len(LI)
+
+    ix = {c: k for k, c in enumerate(ids)}
+    Ii = np.array([ix[c] for c in I]); Ji = np.array([ix[c] for c in J]); Li = np.array([ix[c] for c in LI])
+    Rfix = np.stack([cams[c].R for c in ids]); tfix = np.stack([cams[c].t for c in ids])
+    fidx = np.array([ix[c] for c in free]); 
+    ui0 = np.stack([(XI[:, 0] - cx), (XI[:, 1] - cy)], 1); uj0 = np.stack([(XJ[:, 0] - cx), (XJ[:, 1] - cy)], 1)
+
+    def poses(x):
+        Rall, tall = Rfix.copy(), tfix.copy()
+        P = x[:-1].reshape(-1, 6)
+        Rall[fidx] = Rotation.from_rotvec(P[:, :3]).as_matrix(); tall[fidx] = P[:, 3:]
+        return Rall, tall
+
+    def pose(x, c):
+        Rall, tall = poses(x); return Rall[ix[c]], tall[ix[c]]
+
+    def resid(x):
+        f = x[-1]
+        Rall, tall = poses(x)
+        out = np.empty(n_ep + 2 * n_lm)
+        Ri, Rj, ti, tj = Rall[Ii], Rall[Ji], tall[Ii], tall[Ji]
+        R = np.einsum("nab,ncb->nac", Rj, Ri); t = tj - np.einsum("nab,nb->na", R, ti)
+        ui = np.concatenate([ui0 / f, np.ones((n_ep, 1))], 1); uj = np.concatenate([uj0 / f, np.ones((n_ep, 1))], 1)
+        tx = np.zeros((n_ep, 3, 3)); tx[:, 0, 1], tx[:, 0, 2], tx[:, 1, 0], tx[:, 1, 2], tx[:, 2, 0], tx[:, 2, 1] = -t[:, 2], t[:, 1], t[:, 2], -t[:, 0], -t[:, 1], t[:, 0]
+        E = np.einsum("nab,nbc->nac", tx, R)
+        Eu = np.einsum("nab,nb->na", E, ui); Etu = np.einsum("nba,nb->na", E, uj)
+        out[:n_ep] = (uj * Eu).sum(1) / (np.sqrt(Eu[:, 0] ** 2 + Eu[:, 1] ** 2 + Etu[:, 0] ** 2 + Etu[:, 1] ** 2) + 1e-12) * f
+        Xc = np.einsum("nab,nb->na", Rall[Li], LX) + tall[Li]
+        u = f * Xc[:, 0] / Xc[:, 2] + cx; v = f * Xc[:, 1] / Xc[:, 2] + cy
+        out[n_ep:n_ep + n_lm] = w_lm * (u - LU[:, 0]); out[n_ep + n_lm:] = w_lm * (v - LU[:, 1])
+        return out
+
+    rows, cols = [], []
+    for side in (I, J):
+        m = np.array([c in pos for c in side])
+        base = np.array([6 * pos.get(c, 0) for c in side])
+        for k in range(6):
+            rows.append(np.where(m)[0]); cols.append((base + k)[m])
+    rows.append(np.arange(n_ep)); cols.append(np.full(n_ep, len(x0) - 1))
+    lrow = np.arange(n_lm); lbase = np.array([6 * pos[c] for c in LI])
+    for off in (n_ep, n_ep + n_lm):
+        for k in range(6):
+            rows.append(off + lrow); cols.append(lbase + k)
+        rows.append(off + lrow); cols.append(np.full(n_lm, len(x0) - 1))
+    from scipy.sparse import coo_matrix
+    rr, cc = np.concatenate(rows), np.concatenate(cols)
+    S = coo_matrix((np.ones(len(rr), int), (rr, cc)), shape=(n_ep + 2 * n_lm, len(x0)))
+    r0 = resid(x0)
+    log(f"  BA: {len(free)} cameras, {n_ep} epipolar + {n_lm} landmark observations; Sampson median {np.median(np.abs(r0[:n_ep])):.3f}px  "
+        f"mean {np.mean(np.abs(r0[:n_ep])):.3f}px; landmark median {np.median(np.abs(r0[n_ep:]) / w_lm):.2f}px")
+    res = least_squares(resid, x0, jac_sparsity=S.tocsr(), loss="soft_l1", f_scale=f_scale, max_nfev=max_nfev, x_scale="jac")
+    r1 = resid(res.x)
+    out = {}
+    for c in ids:
+        R, t = pose(res.x, c)
+        out[c] = PnPCamera(res.x[-1] if shared_f else cams[c].f, cams[c].cx, cams[c].cy, cams[c].W, cams[c].H, R, t)
+    ang = [float(np.degrees(np.arccos(np.clip((np.trace(cams[c].R @ out[c].R.T) - 1) / 2, -1, 1)))) for c in free]
+    info = {"sampson_median_before": float(np.median(np.abs(r0[:n_ep]))), "sampson_median_after": float(np.median(np.abs(r1[:n_ep]))),
+            "sampson_mean_before": float(np.mean(np.abs(r0[:n_ep]))), "sampson_mean_after": float(np.mean(np.abs(r1[:n_ep]))),
+            "landmark_median_before": float(np.median(np.abs(r0[n_ep:]) / w_lm)), "landmark_median_after": float(np.median(np.abs(r1[n_ep:]) / w_lm)),
+            "focal_before": f0, "focal_after": float(res.x[-1]), "rot_change_median_deg": float(np.median(ang)), "rot_change_max_deg": float(np.max(ang)),
+            "nfev": int(res.nfev)}
+    return out, info

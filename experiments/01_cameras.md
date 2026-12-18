@@ -178,3 +178,32 @@ moves are sub-millimetre to ~2 mm: **not a visible geometry improvement yet.** W
 a displacement can be trusted; the photometric score is a coarse proxy; one subject, one session, no physical reference. Next levers, in
 order: bundle-adjust the cameras on the LoFTR matches (tightens everything downstream), multi-view tracks instead of pairs, then repeat the
 displacement and look at the result at close range; capture is no longer the bottleneck (the precision mode delivers).
+
+---
+
+# Experiment 8 — bundle adjustment of the cameras on the LoFTR matches (same scan fde5ef07)
+
+Code: `cameras.refine_cameras` (worker/cameras.py), `scripts/experiment_ba.py`. Unknowns: pose of every camera + one shared focal length.
+Cost: Sampson (epipolar) distance of 24.7 k verified LoFTR matches (<= 60 per pair, 465 pairs) with a soft-L1 loss, plus the face landmarks
+reprojected from the model's landmark positions (weight 0.25, keeps the frame and scale of the model). No 3D points; sparse finite-difference
+Jacobian, 40 evaluations. Held-out photos (every 5th precision frame) take no part in matching for triangulation/displacement; for the
+camera adjustment they are matched against training photos (pose only, like a test-time pose fit) so all cameras share one frame.
+
+* Sampson error (median / mean): 1.94 / 3.67 px -> **1.03 / 2.06 px**; focal 1103 -> 1091 px; cameras moved a median 2.7 deg (max 12.6 deg).
+* Triangulated points: 64.5 k -> 77 k kept; scatter around the model: median 0.95 % -> 0.73 %, MAD 0.82 % -> 0.64 % of head height.
+* Landmark anchor residual 1.8 -> 2.15 px (small price for the epipolar fit).
+
+Held-out photo prediction (9 held-out photos, 25 predictions; mean local-contrast L1, lower is better):
+
+| cameras | prior model | displaced from points | shuffled control | displaced beats prior (control) |
+|---|---|---|---|---|
+| landmark PnP | 0.6109 | 0.5987 | 0.6104 | 80 % (48 %) |
+| **bundle-adjusted** | **0.5126** | **0.4909** | 0.5099 | **92 % (68 %)** |
+
+Cameras alone (prior model, same photos): BA beats PnP in 84 % of predictions, mean error 0.6109 -> 0.5126 (-16 %). The displacement on
+top of the better cameras adds another -4.2 % (-2 % for PnP cameras). An earlier version that left the held-out cameras on their PnP poses
+showed no gain at all (0.6097 -> 0.6100): the training cameras had moved but the held-out ones had not, so they no longer shared a frame.
+
+Reading: most of the available gain is in the cameras; surface displacement adds a smaller but consistent improvement on top, and now beats
+the prior in 92 % of predictions. Still sub-millimetre to ~2 mm moves, one subject, proxy metric. Next: multi-photo tracks (one 3D point
+per surface feature instead of per pair), displacement with the refined cameras iterated once, close-range inspection of the mesh.
