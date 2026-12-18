@@ -207,3 +207,33 @@ showed no gain at all (0.6097 -> 0.6100): the training cameras had moved but the
 Reading: most of the available gain is in the cameras; surface displacement adds a smaller but consistent improvement on top, and now beats
 the prior in 92 % of predictions. Still sub-millimetre to ~2 mm moves, one subject, proxy metric. Next: multi-photo tracks (one 3D point
 per surface feature instead of per pair), displacement with the refined cameras iterated once, close-range inspection of the mesh.
+
+---
+
+# Experiment 9 — multi-photo tracks, second pass, close-range look (scan fde5ef07)
+
+Code: `multiview.build_tracks / triangulate_track`, `scripts/experiment_tracks.py`. Close-up: `experiments/09_closeup.png`
+(prior | displaced | displacement x6 | displacement map; the horizontal banding and grid texture in the shaded panels are depth-bucket
+artefacts of my quick renderer, not of the mesh).
+
+* Tracks: LoFTR points of different pairs rarely coincide (its keypoints are not repeatable), so linking within 2 px gave only 4.7 k
+  tracks with >= 3 photos (median 3, max 17); 3.3 k triangulated (reprojection rms 1.3 px). The pair cloud has 77 k points.
+* Held-out prediction error (same protocol, new placement so absolute values differ from experiment 8; prior 0.4669):
+
+| displacement from | mean error | vs prior | beats prior | median / p90 move (% head height) |
+|---|---|---|---|---|
+| pair points (exp 8 method) | 0.4557 | -2.4 % | 81 % | 0.28 / 0.76 |
+| track points | 0.4618 | -1.1 % | 93 % | 0.16 / 0.41 |
+| track points, 2nd pass | 0.4601 | -1.5 % | 96 % | 0.07 / 0.21 |
+| 2nd pass, finer radius | 0.4610 | -1.3 % | 96 % | 0.05 / 0.14 |
+| control: shuffled | 0.4692 | +0.5 % | 33 % | |
+
+Reading: tracks are cleaner (more consistent wins) but too few to carry the correction, so the mean gain is *smaller* than with pair
+points; a second pass barely moves anything (the first already absorbed what the points support). **Neither tracks nor a second pass is
+worth keeping.** Close-up: the displacement is a smooth, low-frequency reshaping of about +-0.5 % (about +-1.3 mm): brow ridges and
+cheeks out, eye sockets and the area beside the nose in, which is anatomically sensible; no pore/wrinkle-scale detail appears, and
+amplified x6 the field shows lumpy fold-over only at the edge of the supported area (so keep x1 and the taper).
+
+Net result of the camera/geometry line of work on this scan: bundle-adjusted cameras -16 % held-out error (the big win); pair-point
+displacement -2 to -4 % more; everything beyond that is noise-level with a webcam-quality input. The cameras are the reusable asset:
+they would also fix the texture stage's orthographic, yaw-only alignment (plan F09), which is the more visible improvement.

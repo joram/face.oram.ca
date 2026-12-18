@@ -176,3 +176,62 @@ def loftr_match(oa, ob, conf=0.5, ransac_px=2.0, size=640):
     if Fm is None: return np.zeros((0, 2)), np.zeros((0, 2)), n
     inl = inl.ravel().astype(bool)
     return a[inl], b[inl], n
+
+
+# ---------------------------------------------------------------- multi-photo tracks (experiment 9)
+def build_tracks(matches, prox=1.0, max_spread=3.0, min_views=3):
+    """link pairwise matches into tracks: a match joins its two pixels; pixels of one photo that coincide (within `prox` px) in different
+    pairs are the same feature.  matches: [(i, j, a (n,2), b (n,2))].  returns [list of (photo, x, y)] with >= min_views photos"""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+    photo, xy, ea, eb = [], [], [], []
+    n = 0
+    for i, j, a, b in matches:
+        m = len(a)
+        photo += [i] * m + [j] * m; xy.append(a); xy.append(b)
+        ea.append(np.arange(n, n + m)); eb.append(np.arange(n + m, n + 2 * m)); n += 2 * m
+    photo = np.array(photo); xy = np.concatenate(xy)
+    ea, eb = np.concatenate(ea), np.concatenate(eb)
+    pa, pb = [], []
+    for ph in np.unique(photo):
+        idx = np.where(photo == ph)[0]
+        pr = cKDTree(xy[idx]).query_pairs(prox, output_type="ndarray")
+        if len(pr): pa.append(idx[pr[:, 0]]); pb.append(idx[pr[:, 1]])
+    A = np.concatenate([ea] + pa); B = np.concatenate([eb] + pb)
+    g = coo_matrix((np.ones(len(A)), (A, B)), shape=(n, n))
+    _, lab = connected_components(g, directed=False)
+    order = np.argsort(lab, kind="stable"); lab_s = lab[order]
+    cuts = np.flatnonzero(np.diff(lab_s)) + 1
+    tracks = []
+    for grp in np.split(order, cuts):
+        if len(grp) < min_views: continue
+        ph = photo[grp]
+        if len(np.unique(ph)) < min_views: continue
+        obs_ = []
+        for p in np.unique(ph):
+            pts = xy[grp[ph == p]]
+            if np.ptp(pts, axis=0).max() > max_spread: obs_ = None; break           # a chain that wandered: not one feature
+            obs_.append((int(p), *pts.mean(0)))
+        if obs_: tracks.append(obs_)
+    return tracks
+
+
+def triangulate_track(cams, obs_, max_reproj=2.5, min_views=3, min_angle=5.0):
+    """multi-view DLT with iterative removal of the worst view.  returns (X, reprojection rms px, number of views) or None"""
+    obs_ = list(obs_)
+    while len(obs_) >= min_views:
+        A = []
+        for p, u, v in obs_:
+            P = cams[p].P(); A += [u * P[2] - P[0], v * P[2] - P[1]]
+        X = np.linalg.svd(np.array(A))[2][-1]; X = X[:3] / X[3]
+        err = []
+        for p, u, v in obs_:
+            q, z = cams[p].project(X[None]); err.append(np.inf if z[0] <= 0 else float(np.hypot(q[0, 0] - u, q[0, 1] - v)))
+        worst = int(np.argmax(err))
+        if err[worst] <= max_reproj:
+            C = np.array([centre(cams[p]) for p, _, _ in obs_]); R = X - C; R /= np.linalg.norm(R, axis=1, keepdims=True)
+            ang = np.degrees(np.arccos(np.clip(R @ R.T, -1, 1))).max()
+            return (X, float(np.sqrt(np.mean(np.square(err)))), len(obs_)) if ang >= min_angle else None
+        obs_.pop(worst)
+    return None

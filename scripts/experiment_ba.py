@@ -65,6 +65,12 @@ t0 = time.time()
 new_cams, info = cameras.refine_cameras(cams, train + held, sub, lm_obs, X3, vis)
 print("  after:", {k: round(v, 3) if isinstance(v, float) else v for k, v in info.items()}, f"({time.time()-t0:.0f}s)", flush=True)
 cams_ba = dict(cams); cams_ba.update(new_cams)
+sid_ = sorted(cams_ba)
+np.savez(prefix + "_cams.npz", ids=sid_, keys=[obs[i].key for i in sid_], held=held, train=train, f=[cams_ba[i].f for i in sid_], cx=[cams_ba[i].cx for i in sid_],
+         cy=[cams_ba[i].cy for i in sid_], R=np.array([cams_ba[i].R for i in sid_]), t=np.array([cams_ba[i].t for i in sid_]),
+         f_pnp=[cams[i].f for i in sid_], R_pnp=np.array([cams[i].R for i in sid_]), t_pnp=np.array([cams[i].t for i in sid_]))
+placed.export(prefix + "_placed.glb")
+if os.environ.get("BA_ONLY"): sys.exit(0)
 
 face_z = np.percentile(V[:, 2], 40); region = V[:, 2] > face_z
 
